@@ -359,8 +359,19 @@ fun MainScreen(fragmentActivity: FragmentActivity) {
         }
     }
     DisposableEffect(fragmentActivity) {
-        val observer = LifecycleEventObserver { _, _ ->
+        var wasBackgrounded = false
+        val observer = LifecycleEventObserver { _, event ->
             foreground = fragmentActivity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            when (event) {
+                Lifecycle.Event.ON_STOP -> wasBackgrounded = true
+                Lifecycle.Event.ON_RESUME -> if (wasBackgrounded) {
+                    wasBackgrounded = false
+                    if (!isDemoMode) {
+                        SessionRenewer.autoRefreshOnLaunchOrResume(fragmentActivity, isColdStart = false)
+                    }
+                }
+                else -> Unit
+            }
         }
         fragmentActivity.lifecycle.addObserver(observer)
         onDispose { fragmentActivity.lifecycle.removeObserver(observer) }
@@ -418,6 +429,13 @@ fun MainScreen(fragmentActivity: FragmentActivity) {
     LaunchedEffect(session.token, session.expired) {
         SessionRenewer.sessionChanged()
         if (session.expired) SessionRenewer.request(session.token)
+    }
+
+    // 冷启动按账号只触发一次自动续期（Activity 重建/切深色模式不会重复跑）
+    LaunchedEffect(session.token.accountStorageKey, isDemoMode) {
+        if (!isDemoMode) {
+            SessionRenewer.autoRefreshOnLaunchOrResume(fragmentActivity, isColdStart = true)
+        }
     }
 
     LaunchedEffect(safeSelectedTab, isDemoMode) {

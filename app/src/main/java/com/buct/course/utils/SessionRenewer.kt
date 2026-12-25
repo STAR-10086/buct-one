@@ -9,7 +9,9 @@ import com.buct.course.login.PasswordLoginGateway
 import com.buct.course.login.PasswordLoginGatewayFactory
 import com.buct.course.login.SecondaryVerificationGateway
 import com.buct.course.manager.SessionToken
+import com.buct.course.manager.SyncSettings
 import com.buct.course.manager.UserManager
+import com.buct.one.data.sync.SsoSilentRelogin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -68,6 +70,13 @@ object SessionRenewer {
     /** 二次验证 5 分钟无操作自动放弃，避免网关实例被无限期挂住。 */
     private const val VERIFICATION_TIMEOUT_MS = 5 * 60 * 1000L
 
+    /** 冷启动/回前台自动续期的节流间隔；期间内成功续期过就不再重复跑密码登录。 */
+    private const val FOREGROUND_RENEW_INTERVAL_MS = 15 * 60 * 1000L
+
+    @Volatile private var lastSuccessElapsedMs: Long = 0L
+    @Volatile private var lastSuccessAccountKey: String = ""
+    @Volatile private var coldStartTriggeredAccountKey: String? = null
+
     private val mutableVerification = MutableStateFlow(SecondaryVerificationUi())
     val verification = mutableVerification.asStateFlow()
 
@@ -103,7 +112,16 @@ object SessionRenewer {
             sessions = user.sessionState,
             now = SystemClock::elapsedRealtime,
             canRestore = { user.currentSchool != null && user.canAutoRelogin() },
-            install = { expected, cookie -> user.saveCookieIfCurrent(expected, cookie) },
+            install = { expected, cookie ->
+                val installed = user.saveCookieIfCurrent(expected, cookie)
+                if (installed != null) {
+                    lastSuccessElapsedMs = SystemClock.elapsedRealtime()
+                    lastSuccessAccountKey = expected.accountStorageKey
+                    // 新 sidportal 会话立即可被下游模块复用，不必再等 30s 失败冷却
+                    SsoSilentRelogin.resetCooldown()
+                }
+                installed
+            },
             login = { _, done ->
                 val school = requireNotNull(user.currentSchool)
                 val gateway = PasswordLoginGatewayFactory.create(school)
@@ -205,7 +223,48 @@ object SessionRenewer {
         UserManager.getInstance().currentSchool?.academicSystem != "southsoft" &&
             coordinator.canAttempt(UserManager.getInstance().sessionState.token)
 
-    fun sessionChanged() = onMain { coordinator.sessionChanged() }
+    fun sessionChanged() = onMain {
+        coordinator.sessionChanged()
+        // 成功续期会 bump session.token，从而触发这里；只有账号真的切走才清掉节流/去重记录
+        val accountKey = UserManager.getInstance().currentAccountStorageKey
+        if (lastSuccessAccountKey.isNotEmpty() && accountKey != lastSuccessAccountKey) {
+            lastSuccessElapsedMs = 0L
+            lastSuccessAccountKey = ""
+            coldStartTriggeredAccountKey = null
+        }
+    }
+
+    /**
+     * 纯判定：当前是否应该自动续期。
+     * 冷启动按账号去重（防 Activity 重建/切换深色模式重复触发）；回前台只在过期或超过节流窗时触发。
+     */
+    fun shouldAutoRefresh(isColdStart: Boolean, expired: Boolean, accountKey: String, nowElapsedMs: Long): Boolean {
+        val recentlyRenewed = lastSuccessAccountKey == accountKey && lastSuccessElapsedMs > 0L &&
+            (nowElapsedMs - lastSuccessElapsedMs) < FOREGROUND_RENEW_INTERVAL_MS
+        if (isColdStart) {
+            return !(coldStartTriggeredAccountKey == accountKey && !expired && recentlyRenewed)
+        }
+        return expired || !recentlyRenewed
+    }
+
+    /** 冷启动或从后台回前台时自动续期；未开启在线同步、演示模式或不可恢复时静默跳过。 */
+    @JvmStatic
+    fun autoRefreshOnLaunchOrResume(
+        context: Context,
+        isColdStart: Boolean,
+        onDone: (SessionRecoveryResult) -> Unit = {}
+    ) = onMain {
+        val user = UserManager.getInstance()
+        if (user.isDemoMode || !SyncSettings.enabled(context.applicationContext) || !canRenew()) return@onMain
+        val session = user.sessionState.state.value
+        val token = session.token
+        val accountKey = token.accountStorageKey
+        val now = SystemClock.elapsedRealtime()
+        if (!shouldAutoRefresh(isColdStart, session.expired, accountKey, now)) return@onMain
+        if (isColdStart) coldStartTriggeredAccountKey = accountKey
+        // manual=false：尊重 60s 失败冷却，离线/断网时不会反复拉起登录
+        request(token, manual = false, onDone = onDone)
+    }
 
     fun request(
         expected: SessionToken,
