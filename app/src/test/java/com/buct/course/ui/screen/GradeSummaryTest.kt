@@ -8,8 +8,23 @@ class GradeSummaryTest {
         credits: String,
         gpa: String,
         name: String = "课程",
-        score: String = "85"
-    ) = GradeItemUi(name, score, credits, gpa, "")
+        score: String = "85",
+        type: String = "",
+        code: String = "",
+        year: String = "",
+        term: String = "",
+        examNature: String = ""
+    ) = GradeItemUi(
+        courseName = name,
+        grade = score,
+        credits = credits,
+        gpa = gpa,
+        courseType = type,
+        year = year,
+        term = term,
+        courseCode = code,
+        examNature = examNature
+    )
 
     @Test fun passFailAndBlankGradesDoNotEnterGpa() {
         assertEquals(
@@ -46,5 +61,36 @@ class GradeSummaryTest {
             grade("4", "", name = "未出分", score = "")
         )
         assertEquals(3.5, earnedCredits(grades), 1e-6)
+    }
+
+    @Test fun semesterWeightedAverageScoreComputesCreditWeightedMean() {
+        val grades = listOf(
+            grade("4", "", name = "高数", score = "95"),
+            grade("2", "", name = "大物", score = "80"),
+            grade("2", "", name = "英语", score = "A-") // 87
+        )
+        assertEquals("89.25", semesterWeightedAverageScore(grades))
+    }
+
+    @Test fun semesterWeightedAverageScoreDeduplicatesRetakeAttempts() {
+        val grades = listOf(
+            grade("4", "", name = "高数", score = "50", code = "MAT1", year = "2024", term = "12"),
+            grade("4", "", name = "高数", score = "80", code = "MAT1", year = "2025", term = "3"),
+            grade("2", "", name = "英语", score = "90", code = "ENG1")
+        )
+        assertEquals("83.33", semesterWeightedAverageScore(grades))
+    }
+
+    @Test fun semesterWeightedAverageScoreExcludesPeQualityAndPassFail() {
+        val excluded = listOf(
+            grade("3", "", name = "体育(1)", score = "100"),
+            grade("2", "", name = "摄影", score = "95", type = "素质教育课程选修"),
+            grade("2", "", name = "实验", score = "合格"),
+            grade("1", "", name = "未出分", score = "--")
+        )
+        assertEquals("--", semesterWeightedAverageScore(excluded))
+
+        val mixed = excluded + grade("2", "", name = "高数", score = "88")
+        assertEquals("88.00", semesterWeightedAverageScore(mixed))
     }
 }

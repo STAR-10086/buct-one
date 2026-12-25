@@ -66,4 +66,51 @@ class BuctGpaScaleTest {
             assertFalse("grade '$it' should not earn credit", BuctGpaScale.isCreditEarned(it))
         }
     }
+
+    @Test
+    fun `numericScoreFromGrade keeps numeric scores and applies makeup pass rule`() {
+        assertEquals(92.5, BuctGpaScale.numericScoreFromGrade("92.5")!!, 1e-6)
+        assertEquals(60.0, BuctGpaScale.numericScoreFromGrade("60", examNature = "补考一")!!, 1e-6)
+        assertEquals(0.0, BuctGpaScale.numericScoreFromGrade("0")!!, 1e-6)
+        assertEquals(60.0, BuctGpaScale.numericScoreFromGrade("及格", examNature = "补考一")!!, 1e-6)
+        assertEquals(65.0, BuctGpaScale.numericScoreFromGrade("及格")!!, 1e-6)
+    }
+
+    @Test
+    fun `numericScoreFromGrade maps five level Chinese grades`() {
+        val expected = mapOf(
+            "优" to 95.0, "优秀" to 95.0,
+            "良" to 85.0, "良好" to 85.0,
+            "中" to 75.0, "中等" to 75.0,
+            "不及格" to 0.0
+        )
+        expected.forEach { (grade, score) ->
+            assertEquals("grade $grade", score, BuctGpaScale.numericScoreFromGrade(grade)!!, 1e-6)
+        }
+    }
+
+    @Test
+    fun `numericScoreFromGrade maps letter grades to 4_33 midpoints`() {
+        val expected = mapOf(
+            "A+" to 97.5, "A" to 92.0, "A-" to 87.0,
+            "B+" to 83.0, "B" to 79.5, "B-" to 76.0,
+            "C+" to 73.0, "C" to 69.5, "C-" to 65.5,
+            "D+" to 62.0, "D" to 60.0,
+            "F" to 0.0, "E" to 0.0
+        )
+        expected.forEach { (letter, score) ->
+            assertEquals("letter $letter", score, BuctGpaScale.numericScoreFromGrade(letter)!!, 1e-6)
+        }
+        assertEquals(79.5, BuctGpaScale.numericScoreFromGrade("b")!!, 1e-6)
+    }
+
+    @Test
+    fun `numericScoreFromGrade returns null for pass fail ungraded and unknown`() {
+        listOf("P", "U", "Pass", "合格", "不合格", "通过", "不通过", "未通过").forEach {
+            assertNull("grade '$it' should not have numeric score", BuctGpaScale.numericScoreFromGrade(it))
+        }
+        listOf("", "--", "null", "未出分", "缓考", "缺考", "免修", "未知等级").forEach {
+            assertNull("grade '$it' should not have numeric score", BuctGpaScale.numericScoreFromGrade(it))
+        }
+    }
 }

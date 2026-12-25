@@ -89,5 +89,39 @@ object BuctGpaScale {
         }
     }
 
+    /**
+     * 将等级制成绩折算为百分制分数（用于加权平均分）：
+     * 五级制按正方教务通用折算（优 95 / 良 85 / 中 75 / 及格 65，补考及格按 60），
+     * 字母等级取北化 4.33 制各档中值；两级制（合格/不合格/P/U）、未出分等返回 null。
+     */
+    fun numericScoreFromGrade(grade: String, examNature: String = ""): Double? {
+        if (isPassFailGrade(grade)) return null
+        val raw = grade.trim()
+        if (raw.uppercase(Locale.ROOT) in ungradedTokens) return null
+        raw.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let { return it }
+        when (raw) {
+            "优", "优秀" -> return 95.0
+            "良", "良好" -> return 85.0
+            "中", "中等" -> return 75.0
+            "及格" -> return if (examNature.contains("补考")) 60.0 else 65.0
+            "不及格" -> return 0.0
+        }
+        return when (raw.uppercase(Locale.ROOT)) {
+            "A+" -> 97.5
+            "A" -> 92.0
+            "A-" -> 87.0
+            "B+" -> 83.0
+            "B" -> 79.5
+            "B-" -> 76.0
+            "C+" -> 73.0
+            "C" -> 69.5
+            "C-" -> 65.5
+            "D+" -> 62.0
+            "D" -> 60.0
+            "F", "E" -> 0.0
+            else -> null
+        }
+    }
+
     fun formatGradePoint(point: Double): String = String.format(Locale.ROOT, "%.2f", point)
 }

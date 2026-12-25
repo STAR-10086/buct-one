@@ -156,4 +156,40 @@ class GradesAnalyticsTest {
         assertEquals("2", normalizeGradeTerm("12"))
         assertEquals("2025", normalizeGradeYear("2025-2026"))
     }
+
+    @Test
+    fun `buildYearlyWeightedTrend computes credit weighted scores and skips excluded courses`() {
+        val grades = listOf(
+            grade("高数", "4.0", "", "2023", "3", score = "95"),
+            grade("线代", "2.0", "", "2023-2024", "12", score = "80"),
+            grade("大物", "3.0", "", "2024", "3", score = "优"),
+            grade("体育(1)", "1.0", "", "2024", "3", score = "100"),
+            grade("摄影艺术", "2.0", "", "2024", "3", type = "素质教育课程选修", score = "合格"),
+            grade("在读未出分", "3.0", "", "2024", "3", score = "--")
+        )
+        val trend = buildYearlyWeightedTrend(grades)
+        assertEquals(2, trend.size)
+        assertEquals("23-24", trend[0].shortLabel)
+        val y1Weighted = 4.0 * 95.0 + 2.0 * 80.0
+        assertEquals(y1Weighted / 6.0, trend[0].score, 0.001)
+        assertEquals("24-25", trend[1].shortLabel)
+        assertEquals((y1Weighted + 3.0 * 95.0) / 9.0, trend[1].score, 0.001)
+        assertEquals(9.0, trend[1].credits, 0.001)
+        assertEquals(3, trend[1].courseCount)
+    }
+
+    @Test
+    fun `buildTermWeightedTrend deduplicates retake and makeup attempts`() {
+        val grades = listOf(
+            grade("CourseA", "2.0", "", "2024", "3", score = "60", code = "A1"),
+            grade("CourseB", "2.0", "", "2024", "3", score = "90", code = "B1"),
+            grade("CourseA", "2.0", "", "2024", "12", score = "80", code = "A1", examNature = "重修")
+        )
+        val trend = buildTermWeightedTrend(grades)
+        assertEquals(listOf("24-25·1", "24-25·2"), trend.map { it.shortLabel })
+        assertEquals((2.0 * 60.0 + 2.0 * 90.0) / 4.0, trend[0].score, 0.001)
+        assertEquals((2.0 * 80.0 + 2.0 * 90.0) / 4.0, trend[1].score, 0.001)
+        assertEquals(4.0, trend[1].credits, 0.001)
+        assertEquals(2, trend[1].courseCount)
+    }
 }

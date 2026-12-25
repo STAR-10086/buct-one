@@ -98,6 +98,7 @@ import com.buct.course.ui.theme.SemanticDanger
 import com.buct.course.ui.theme.SemanticInfo
 import com.buct.course.ui.theme.SemanticSuccess
 import com.buct.course.ui.theme.SemanticWarning
+import java.util.Locale
 
 data class GradeItemUi(
     val courseName: String,
@@ -314,6 +315,33 @@ internal fun semesterAverageGpa(grades: List<GradeItemUi>): String {
     return if (credits > 0) java.lang.String.format(java.util.Locale.ROOT, "%.2f", graded.sumOf { it.first * it.second } / credits) else "--"
 }
 
+internal fun effectiveWeightedScore(g: GradeItemUi): Double? {
+    if (isGpaExcludedGrade(g)) return null
+    return BuctGpaScale.numericScoreFromGrade(g.grade, g.examNature)
+}
+
+internal fun isGradedForWeightedScore(g: GradeItemUi): Boolean {
+    if (isGpaExcludedGrade(g)) return false
+    val raw = g.grade.trim()
+    if (raw.isEmpty() || raw == "--" || raw.equals("null", ignoreCase = true) ||
+        raw == "未出分" || raw == "缓考" || raw == "免修" || raw == "缺考"
+    ) return false
+    val c = g.credits.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: return false
+    val s = effectiveWeightedScore(g) ?: return false
+    return c > 0.0 && s >= 0.0
+}
+
+internal fun semesterWeightedAverageScore(grades: List<GradeItemUi>): String {
+    // 与 GPA 统一口径：素质教育、体育、两级制课程不计入，同一门课只取最优一次
+    val graded = deduplicateBestAttempts(grades).filter { isGradedForWeightedScore(it) }.mapNotNull { grade ->
+        val credit = grade.credits.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: return@mapNotNull null
+        val score = effectiveWeightedScore(grade) ?: return@mapNotNull null
+        credit to score
+    }
+    val credits = graded.sumOf { it.first }
+    return if (credits > 0) String.format(Locale.ROOT, "%.2f", graded.sumOf { it.first * it.second } / credits) else "--"
+}
+
 data class OverallStatsUi(
     val gpa: String,
     val credits: String,
@@ -323,7 +351,8 @@ data class OverallStatsUi(
     val medium: Int,
     val pass: Int,
     val notGraded: Int = 0,
-    val fail: Int = 0
+    val fail: Int = 0,
+    val weightedAverage: String = ""
 )
 
 /**
@@ -651,6 +680,9 @@ private fun OverallGradesContent(
         else grades.filter { classifyGradeBucket(it.grade) == selectedBucket }
     }
     val rowKeys = remember(visibleGrades) { gradeRowKeys(visibleGrades) }
+    val weightedAvg = remember(grades, stats.weightedAverage) {
+        stats.weightedAverage.ifBlank { semesterWeightedAverageScore(grades) }
+    }
     when {
         isLoading && grades.isEmpty() -> {
             Box(
@@ -691,6 +723,7 @@ private fun OverallGradesContent(
                         SystemStatStrip(
                             items = listOf(
                                 "累计绩点" to stats.gpa.ifBlank { "--" },
+                                "加权均分" to weightedAvg,
                                 "已修学分" to stats.credits.ifBlank { "0" },
                                 "总课程" to stats.courseCount.toString()
                             )
@@ -772,6 +805,7 @@ private fun SemesterGradesContent(
             semesterAverageGpa(grades)
         }
     }
+    val weightedAvg = remember(grades) { semesterWeightedAverageScore(grades) }
     val rowKeys = remember(grades) { gradeRowKeys(grades) }
 
     LazyColumn(
@@ -810,7 +844,8 @@ private fun SemesterGradesContent(
                             SystemStatStrip(
                                 items = listOf(
                                     "平均绩点" to averageGpa,
-                                    "总学分" to String.format("%.1f", totalCredits),
+                                    "加权均分" to weightedAvg,
+                                    "总学分" to String.format(Locale.ROOT, "%.1f", totalCredits),
                                     "课程数" to grades.size.toString()
                                 )
                             )

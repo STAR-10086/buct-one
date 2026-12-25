@@ -62,6 +62,14 @@ internal data class GpaTrendPoint(
     val courseCount: Int
 )
 
+internal data class WeightedTrendPoint(
+    val label: String,
+    val shortLabel: String,
+    val score: Double,
+    val credits: Double,
+    val courseCount: Int
+)
+
 internal data class TargetGpaEstimate(
     val currentGpa: Double,
     val currentCredits: Double,
@@ -70,50 +78,62 @@ internal data class TargetGpaEstimate(
     val alreadyReached: Boolean
 )
 
-internal fun buildYearlyGpaTrend(grades: List<GradeItemUi>): List<GpaTrendPoint> {
-    val buckets = grades
-        .filter { isGradedForGpa(it) }
-        .mapNotNull { item ->
-            val yearKey = normalizeAcademicYearKey(item.year) ?: return@mapNotNull null
-            yearKey to item
-        }
-        .groupBy({ it.first }, { it.second })
-        .entries
-        .sortedBy { it.key }
-        .map { (yearKey, items) ->
-            Triple(fullAcademicYear(yearKey), shortenAcademicYear(yearKey), items)
-        }
-    return buildCumulativeTrend(buckets)
-}
+private fun buildYearBuckets(
+    grades: List<GradeItemUi>,
+    isGraded: (GradeItemUi) -> Boolean
+): List<Triple<String, String, List<GradeItemUi>>> = grades
+    .filter(isGraded)
+    .mapNotNull { item ->
+        val yearKey = normalizeAcademicYearKey(item.year) ?: return@mapNotNull null
+        yearKey to item
+    }
+    .groupBy({ it.first }, { it.second })
+    .entries
+    .sortedBy { it.key }
+    .map { (yearKey, items) ->
+        Triple(fullAcademicYear(yearKey), shortenAcademicYear(yearKey), items)
+    }
 
-internal fun buildTermGpaTrend(grades: List<GradeItemUi>): List<GpaTrendPoint> {
-    val buckets = grades
-        .filter { isGradedForGpa(it) }
-        .mapNotNull { item ->
-            val yearKey = normalizeAcademicYearKey(item.year) ?: return@mapNotNull null
-            val termInfo = normalizeTerm(item.term)
-            (yearKey to termInfo) to item
+private fun buildTermBuckets(
+    grades: List<GradeItemUi>,
+    isGraded: (GradeItemUi) -> Boolean
+): List<Triple<String, String, List<GradeItemUi>>> = grades
+    .filter(isGraded)
+    .mapNotNull { item ->
+        val yearKey = normalizeAcademicYearKey(item.year) ?: return@mapNotNull null
+        val termInfo = normalizeTerm(item.term)
+        (yearKey to termInfo) to item
+    }
+    .groupBy({ it.first }, { it.second })
+    .entries
+    .sortedWith(compareBy({ it.key.first }, { it.key.second.first }, { it.key.second.second }))
+    .map { (key, items) ->
+        val (yearKey, termInfo) = key
+        val (_, shortTerm) = termInfo
+        val shortLabel = if (shortTerm.isBlank()) {
+            shortenAcademicYear(yearKey)
+        } else {
+            "${shortenAcademicYear(yearKey)}·$shortTerm"
         }
-        .groupBy({ it.first }, { it.second })
-        .entries
-        .sortedWith(compareBy({ it.key.first }, { it.key.second.first }, { it.key.second.second }))
-        .map { (key, items) ->
-            val (yearKey, termInfo) = key
-            val (_, shortTerm) = termInfo
-            val shortLabel = if (shortTerm.isBlank()) {
-                shortenAcademicYear(yearKey)
-            } else {
-                "${shortenAcademicYear(yearKey)}·$shortTerm"
-            }
-            val fullLabel = if (shortTerm.isBlank()) {
-                fullAcademicYear(yearKey)
-            } else {
-                "${fullAcademicYear(yearKey)} 第${shortTerm}学期"
-            }
-            Triple(fullLabel, shortLabel, items)
+        val fullLabel = if (shortTerm.isBlank()) {
+            fullAcademicYear(yearKey)
+        } else {
+            "${fullAcademicYear(yearKey)} 第${shortTerm}学期"
         }
-    return buildCumulativeTrend(buckets)
-}
+        Triple(fullLabel, shortLabel, items)
+    }
+
+internal fun buildYearlyGpaTrend(grades: List<GradeItemUi>): List<GpaTrendPoint> =
+    buildCumulativeTrend(buildYearBuckets(grades, ::isGradedForGpa))
+
+internal fun buildTermGpaTrend(grades: List<GradeItemUi>): List<GpaTrendPoint> =
+    buildCumulativeTrend(buildTermBuckets(grades, ::isGradedForGpa))
+
+internal fun buildYearlyWeightedTrend(grades: List<GradeItemUi>): List<WeightedTrendPoint> =
+    buildCumulativeWeightedTrend(buildYearBuckets(grades, ::isGradedForWeightedScore))
+
+internal fun buildTermWeightedTrend(grades: List<GradeItemUi>): List<WeightedTrendPoint> =
+    buildCumulativeWeightedTrend(buildTermBuckets(grades, ::isGradedForWeightedScore))
 
 internal fun estimateTargetGpa(
     grades: List<GradeItemUi>,
@@ -220,6 +240,49 @@ private fun buildCumulativeTrend(
     }
 }
 
+/** 与 GPA 趋势同口径的累计加权平均分：同一门课重修/补考只保留更优一次。 */
+internal fun buildCumulativeWeightedTrend(
+    buckets: List<Triple<String, String, List<GradeItemUi>>>
+): List<WeightedTrendPoint> {
+    val bestByCourse = LinkedHashMap<String, GradeItemUi>()
+    return buildList {
+        for ((label, shortLabel, items) in buckets) {
+            if (items.isEmpty()) continue
+            var updated = false
+            for (g in items) {
+                val c = g.credits.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: continue
+                if (effectiveWeightedScore(g) == null || c <= 0.0) continue
+                val key = gradeCourseDedupKey(g)
+                val prev = bestByCourse[key]
+                bestByCourse[key] = if (prev == null) g else pickBetterGradeAttempt(prev, g)
+                updated = true
+            }
+            if (!updated) continue
+
+            var cumulativeCredits = 0.0
+            var cumulativeWeighted = 0.0
+            var cumulativeCount = 0
+            for (g in bestByCourse.values) {
+                val c = g.credits.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: continue
+                val s = effectiveWeightedScore(g) ?: continue
+                cumulativeCredits += c
+                cumulativeWeighted += c * s
+                cumulativeCount++
+            }
+            if (cumulativeCredits <= 0.0 || cumulativeCount == 0) continue
+            add(
+                WeightedTrendPoint(
+                    label = label,
+                    shortLabel = shortLabel,
+                    score = cumulativeWeighted / cumulativeCredits,
+                    credits = cumulativeCredits,
+                    courseCount = cumulativeCount
+                )
+            )
+        }
+    }
+}
+
 private fun shortenAcademicYear(yearKey: String): String {
     val y = yearKey.toIntOrNull()
     if (y != null && yearKey.length == 4) {
@@ -235,11 +298,22 @@ private fun shortenAcademicYear(yearKey: String): String {
 @Composable
 internal fun GpaTrendCard(grades: List<GradeItemUi>) {
     var byYear by remember { mutableStateOf(true) }
+    var weightedMode by remember { mutableStateOf(false) }
     val yearlyPoints = remember(grades) { buildYearlyGpaTrend(grades) }
     val termPoints = remember(grades) { buildTermGpaTrend(grades) }
-    val points = if (byYear) yearlyPoints else termPoints
+    val yearlyWeighted = remember(grades) { buildYearlyWeightedTrend(grades) }
+    val termWeighted = remember(grades) { buildTermWeightedTrend(grades) }
 
-    if (yearlyPoints.isEmpty() && termPoints.isEmpty()) return
+    if (yearlyPoints.isEmpty() && termPoints.isEmpty() &&
+        yearlyWeighted.isEmpty() && termWeighted.isEmpty()) return
+
+    val gpaPoints = if (byYear) yearlyPoints else termPoints
+    val weightedPoints = if (byYear) yearlyWeighted else termWeighted
+    val points = if (weightedMode) {
+        weightedPoints.map { GpaTrendPoint(it.label, it.shortLabel, it.score, it.credits, it.courseCount) }
+    } else {
+        gpaPoints
+    }
 
     val cardShape = RoundedCornerShape(22.dp)
     val primary = MaterialTheme.colorScheme.primary
@@ -257,39 +331,59 @@ internal fun GpaTrendCard(grades: List<GradeItemUi>) {
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.ShowChart,
-                    contentDescription = null,
-                    tint = primary,
-                    modifier = Modifier.size(18.dp)
-                )
+            Icon(
+                imageVector = Icons.Outlined.ShowChart,
+                contentDescription = null,
+                tint = primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Column {
                 Text(
-                    text = "累计 GPA 趋势",
+                    text = if (weightedMode) "累计加权分趋势" else "累计 GPA 趋势",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface
                 )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                GlassFilterChip(
-                    label = "按学年",
-                    selected = byYear,
-                    onClick = { byYear = true },
-                    compact = true
-                )
-                GlassFilterChip(
-                    label = "按学期",
-                    selected = !byYear,
-                    onClick = { byYear = false },
-                    compact = true
+                Text(
+                    text = if (weightedMode) "百分制加权平均 · 满分 100" else "北化 4.33 制 · 满分 4.33",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlassFilterChip(
+                label = "绩点",
+                selected = !weightedMode,
+                onClick = { weightedMode = false },
+                compact = true
+            )
+            GlassFilterChip(
+                label = "加权分",
+                selected = weightedMode,
+                onClick = { weightedMode = true },
+                compact = true
+            )
+            Spacer(Modifier.weight(1f))
+            GlassFilterChip(
+                label = "按学年",
+                selected = byYear,
+                onClick = { byYear = true },
+                compact = true
+            )
+            GlassFilterChip(
+                label = "按学期",
+                selected = !byYear,
+                onClick = { byYear = false },
+                compact = true
+            )
         }
 
         if (points.isEmpty()) {
@@ -341,9 +435,17 @@ internal fun GpaTrendCard(grades: List<GradeItemUi>) {
                 }
             }
 
-            val minVal = (points.minOf { it.gpa } - 0.35).coerceAtLeast(0.0)
-            val maxVal = (points.maxOf { it.gpa } + 0.25).coerceAtMost(BuctGpaScale.MAX_GPA)
-            val span = (maxVal - minVal).coerceAtLeast(0.4)
+            val minVal = if (weightedMode) {
+                (points.minOf { it.gpa } - 5.0).coerceAtLeast(0.0)
+            } else {
+                (points.minOf { it.gpa } - 0.35).coerceAtLeast(0.0)
+            }
+            val maxVal = if (weightedMode) {
+                (points.maxOf { it.gpa } + 2.5).coerceAtMost(100.0)
+            } else {
+                (points.maxOf { it.gpa } + 0.25).coerceAtMost(BuctGpaScale.MAX_GPA)
+            }
+            val span = (maxVal - minVal).coerceAtLeast(if (weightedMode) 5.0 else 0.4)
 
             Canvas(
                 modifier = Modifier
