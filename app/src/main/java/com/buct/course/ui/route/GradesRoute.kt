@@ -75,6 +75,10 @@ fun GradesRoute() {
     var examsLoaded by rememberPageData("grades.exams.loaded.$examSemester") { false }
     var examIsLoading by remember { mutableStateOf(false) }
 
+    // 只有网络真正成功后才记录，避免本地缓存命中阻断自动续期后的重新同步
+    var overallSyncedToken by remember { mutableStateOf<SessionToken?>(null) }
+    var examsSyncedKey by remember { mutableStateOf<Pair<SessionToken, String>?>(null) }
+
     // Init semesters
     LaunchedEffect(Unit) {
         val list = if (isDemoMode) {
@@ -119,19 +123,25 @@ fun GradesRoute() {
     }
 
     // "全部"通道：循环所有学期拉取 N305007 成绩并合并（与教务「成绩明细-学年/学期=全部」一致，仅保留有成绩课程）
-    fun fetchAllSemestersGrades(school: SchoolConfig, onDone: (List<GradeItemUi>) -> Unit) {
+    fun fetchAllSemestersGrades(
+        school: SchoolConfig,
+        onDone: (List<GradeItemUi>, Boolean, Boolean) -> Unit
+    ) {
         val sems = semesters.filter { it != "全部" }
         var semIdx = 0
         val merged = mutableListOf<GradeItemUi>()
+        val anySucceeded = java.util.concurrent.atomic.AtomicBoolean(false)
+        val hitAuthExpired = java.util.concurrent.atomic.AtomicBoolean(false)
         fun nextSemester() {
-            if (semIdx >= sems.size) { onDone(merged); return }
+            if (semIdx >= sems.size) { onDone(merged, anySucceeded.get(), hitAuthExpired.get()); return }
             val semester = sems[semIdx]
             semIdx++
             CourseApiClient.getInstance().fetchGrades(school, semester, object : Callback {
                 override fun onFailure(call: Call, e: IOException) { nextSemester() }
                 override fun onResponse(call: Call, response: Response) {
                     val json = response.body?.string() ?: ""
-                    if (isLoginPageHtml(json)) { nextSemester(); return }
+                    if (isLoginPageHtml(json)) { hitAuthExpired.set(true); nextSemester(); return }
+                    anySucceeded.set(true)
                     val items = GradesLogic.parseGradesJson(json).filter {
                         val t = it.grade.trim(); t.isNotEmpty() && t != "--" && t != "null"
                     }
@@ -190,13 +200,91 @@ fun GradesRoute() {
                 if (isLoginPageHtml(html)) return
                 val doc = Jsoup.parse(html)
                 val (gpa, _, _) = GradesLogic.extractSummaryInfo(doc, html)
-                if (gpa.isNotBlank()) officialOverallGpa = gpa
+                if (gpa.isNotBlank()) {
+                    runOnUiThread {
+                        officialOverallGpa = gpa
+                        saveOverallGpaLocal(context, gpa)
+                    }
+                }
             }
         })
     }
 
+    // 本地缓存优先：任何入口都能先把已落盘的展示数据恢复出来
+    fun hydrateSemesterCache(semesterKey: String) {
+        if (semesterGrades.isEmpty()) {
+            val local = loadGradesLocal(context, semesterKey).orEmpty()
+            if (local.isNotEmpty()) {
+                semesterGrades = local
+                semesterLoaded = true
+            }
+        }
+    }
+
+    fun hydrateOverallCache() {
+        if (overallGrades.isEmpty()) {
+            val local = loadOverallLocal(context).orEmpty().map {
+                if (it.detail.isNotBlank() && !com.buct.course.ui.screen.isDetailConsistentWithGrade(it.detail, it.grade)) {
+                    it.copy(detail = "", jxbId = "", jobId = "")
+                } else it
+            }
+            if (local.isNotEmpty()) {
+                overallGrades = local
+                overallLoaded = true
+            }
+        }
+        if (officialOverallGpa.isBlank()) {
+            val cachedGpa = loadOverallGpaLocal(context)
+            if (cachedGpa.isNotBlank()) officialOverallGpa = cachedGpa
+        }
+        if (overallGrades.isNotEmpty() && (overallStats.courseCount == 0 || overallStats.weightedAverage.isBlank())) {
+            overallStats = GradesLogic.calculateStats(overallGrades, officialOverallGpa, 0.0, 0)
+        }
+        if (curriculumNodes.isEmpty()) {
+            val nodes = loadCurriculumLocal(context).orEmpty()
+            if (nodes.isNotEmpty()) {
+                curriculumNodes = nodes
+                curriculumLoaded = true
+            }
+        }
+    }
+
+    fun hydrateExamCache(semesterKey: String) {
+        if (examList.isEmpty()) {
+            val local = loadExamsLocal(context, semesterKey).orEmpty()
+            if (local.isNotEmpty()) {
+                examList = local
+                examsLoaded = true
+            }
+        }
+    }
+
+    fun recoverCookieAndRetry(
+        expectedSession: SessionToken,
+        allowRetry: Boolean,
+        onRecovered: () -> Unit,
+        onFailed: (String) -> Unit
+    ) {
+        fun deliver(action: () -> Unit) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) action()
+            else android.os.Handler(android.os.Looper.getMainLooper()).post(action)
+        }
+        if (allowRetry && com.buct.course.utils.SessionRenewer.canRenew()) {
+            com.buct.course.utils.SessionRepair.repair(context) { outcome ->
+                if (outcome.ok) deliver(onRecovered)
+                else {
+                    CourseApiClient.getInstance().notifyCookieExpired(expectedSession)
+                    deliver { onFailed(outcome.message ?: "登录状态已过期") }
+                }
+            }
+        } else {
+            CourseApiClient.getInstance().notifyCookieExpired(expectedSession)
+            deliver { onFailed("登录状态已过期，请重新登录") }
+        }
+    }
+
     // Logic for Semester Grades
-    fun loadSemesterGrades() {
+    fun loadSemesterGrades(allowAuthRetry: Boolean = true) {
         if (isDemoMode) {
             semesterGrades = DemoData.semesterGrades()
             semesterLoaded = true
@@ -206,11 +294,12 @@ fun GradesRoute() {
         val userManager = UserManager.getInstance()
         val school = userManager.currentSchool
         val requestSemester = currentSemester
+        hydrateSemesterCache(requestSemester)
         Log.e("GradesRoute", "loadSemesterGrades called. sync=" + com.buct.course.manager.SyncSettings.enabled(context)
                 + " school=" + (school?.baseUrl ?: "null") + " semester=" + requestSemester + " demo=" + isDemoMode)
         if (!com.buct.course.manager.SyncSettings.enabled(context)) {
             // 在线同步关闭：只读本地成绩文件，不联网
-            val local = loadGradesLocal(context, currentSemester)
+            val local = loadGradesLocal(context, requestSemester)
             semesterGrades = local ?: emptyList()
             if (local == null) com.buct.course.ui.system.GlassToaster.show("在线同步未开启，暂无本地成绩，请到设置页开启「在线同步」")
             semesterLoaded = true
@@ -227,14 +316,31 @@ fun GradesRoute() {
 
             semesterIsLoading = true
             if (requestSemester == "全部") {
-                fetchAllSemestersGrades(school) { merged ->
+                fetchAllSemestersGrades(school) { merged, anySucceeded, hitAuthExpired ->
+                    if (hitAuthExpired || !anySucceeded) {
+                        runOnUiThreadForAccount(requestAccountKey) { semesterIsLoading = false }
+                        if (hitAuthExpired) {
+                            recoverCookieAndRetry(
+                                expectedSession = requestAccountKey.session,
+                                allowRetry = allowAuthRetry,
+                                onRecovered = { loadSemesterGrades(allowAuthRetry = false) },
+                                onFailed = { msg ->
+                                    runOnUiThread {
+                                        semesterIsLoading = false
+                                        GlassToaster.show("登录已过期（$msg），当前展示历史缓存")
+                                    }
+                                }
+                            )
+                        }
+                        return@fetchAllSemestersGrades
+                    }
                     val working = merged.toMutableList()
                     enrichDetails(school, working) {
                         runOnUiThreadForAccount(requestAccountKey) {
                             semesterIsLoading = false
                             semesterGrades = working
                             semesterLoaded = true
-                            saveGradesLocal(context, "全部", working)
+                            saveGradesLocal(context, requestSemester, working)
                         }
                         // 学期「全部」的平均绩点直接取官方口径（N105515 GPA 2.82），
                         // 合并接口的绩点字段口径与学业情况页不完全一致
@@ -258,10 +364,20 @@ fun GradesRoute() {
                     Log.e("GradesRoute", "GRADE_RAW_800: " + json.take(800))
                     if (!requests.isCurrent(requestAccountKey)) return
 
-                    // 检测Cookie过期
+                    // 检测Cookie过期：保留已有缓存，先尝试自动续期并重试一次
                     if (isLoginPageHtml(json)) {
                         runOnUiThreadForAccount(requestAccountKey) { semesterIsLoading = false }
-                        CourseApiClient.getInstance().notifyCookieExpired(requestAccountKey.session)
+                        recoverCookieAndRetry(
+                            expectedSession = requestAccountKey.session,
+                            allowRetry = allowAuthRetry,
+                            onRecovered = { loadSemesterGrades(allowAuthRetry = false) },
+                            onFailed = { msg ->
+                                runOnUiThread {
+                                    semesterIsLoading = false
+                                    GlassToaster.show("登录已过期（$msg），当前展示历史缓存")
+                                }
+                            }
+                        )
                         return
                     }
 
@@ -283,7 +399,7 @@ fun GradesRoute() {
                                     semesterIsLoading = false
                                     semesterGrades = items
                                     semesterLoaded = true
-                                    saveGradesLocal(context, currentSemester, items)
+                                    saveGradesLocal(context, requestSemester, items)
                                 }
                             }
 
@@ -302,7 +418,7 @@ fun GradesRoute() {
                                             semesterIsLoading = false
                                             semesterGrades = workingList
                                             semesterLoaded = true
-                                            saveGradesLocal(context, currentSemester, workingList)
+                                            saveGradesLocal(context, requestSemester, workingList)
                                         }
                                         return
                                     }
@@ -351,9 +467,20 @@ fun GradesRoute() {
     LaunchedEffect(currentSemester, session.token) {
         requests.cancel("semester")
         semesterIsLoading = false
-        // 在线同步开启时强制走网络（忽略 semesterLoaded 缓存），保证拿到官网最新成绩
-        val forceRefresh = com.buct.course.manager.SyncSettings.enabled(context)
-        if (currentSemester.isNotEmpty() && (!semesterLoaded || forceRefresh)) loadSemesterGrades()
+        if (currentSemester.isNotEmpty()) {
+            hydrateSemesterCache(currentSemester)
+            if (currentSemester == "全部" && officialOverallGpa.isBlank()) {
+                val cachedGpa = loadOverallGpaLocal(context)
+                if (cachedGpa.isNotBlank()) officialOverallGpa = cachedGpa
+            }
+        }
+        val syncOn = com.buct.course.manager.SyncSettings.enabled(context)
+        if (!syncOn) {
+            if (currentSemester.isNotEmpty() && !semesterLoaded) loadSemesterGrades(allowAuthRetry = false)
+            return@LaunchedEffect
+        }
+        if (session.expired) return@LaunchedEffect
+        if (currentSemester.isNotEmpty()) loadSemesterGrades(allowAuthRetry = true)
     }
 
     // Logic for Overall Grades
@@ -461,7 +588,7 @@ fun GradesRoute() {
         next()
     }
 
-    fun loadOverallGrades() {
+    fun loadOverallGrades(allowAuthRetry: Boolean = true) {
         if (isDemoMode) {
             overallGrades = DemoData.overallGrades()
             overallStats = DemoData.overallStats
@@ -471,6 +598,7 @@ fun GradesRoute() {
             curriculumIsLoading = false
             return
         }
+        hydrateOverallCache()
         val userManager = UserManager.getInstance()
         val school = userManager.currentSchool
         if (!com.buct.course.manager.SyncSettings.enabled(context)) {
@@ -527,19 +655,44 @@ fun GradesRoute() {
                             overallIsLoading = false
                             curriculumIsLoading = false
                         }
-                        CourseApiClient.getInstance().notifyCookieExpired(requestAccountKey.session)
+                        recoverCookieAndRetry(
+                            expectedSession = requestAccountKey.session,
+                            allowRetry = allowAuthRetry,
+                            onRecovered = {
+                                overallIsLoading = false
+                                curriculumIsLoading = false
+                                loadOverallGrades(allowAuthRetry = false)
+                            },
+                            onFailed = { msg ->
+                                runOnUiThread {
+                                    overallIsLoading = false
+                                    curriculumIsLoading = false
+                                    GlassToaster.show("登录已过期（$msg），当前展示历史缓存")
+                                }
+                            }
+                        )
                         return
                     }
 
                     val doc = Jsoup.parse(html)
                     val (gpa, credits, count) = GradesLogic.extractSummaryInfo(doc, html)
                     
-                    // 记录官方绩点（学期「全部」页展示官方口径）
-                    officialOverallGpa = gpa
-                    
-                    // Update initial stats from summary
+                    // 记录官方绩点（学期「全部」页展示官方口径），并保留已缓存数据的分布档位
                     runOnUiThreadForAccount(requestAccountKey) {
-                        overallStats = OverallStatsUi(gpa, credits.toString(), count, 0, 0, 0, 0)
+                        if (gpa.isNotBlank()) {
+                            officialOverallGpa = gpa
+                            saveOverallGpaLocal(context, gpa)
+                        }
+                        val prev = overallStats
+                        overallStats = if (overallGrades.isNotEmpty()) {
+                            prev.copy(
+                                gpa = gpa.ifBlank { prev.gpa },
+                                credits = if (credits > 0.0) credits.toString() else prev.credits,
+                                courseCount = if (count > 0) count else prev.courseCount
+                            )
+                        } else {
+                            OverallStatsUi(gpa, credits.toString(), count, 0, 0, 0, 0)
+                        }
                     }
 
                     val xfyqjdIds = GradesLogic.extractXfyqjdIds(doc, html)
@@ -558,6 +711,7 @@ fun GradesRoute() {
                         runOnUiThreadForAccount(requestAccountKey) {
                             overallIsLoading = false
                             overallLoaded = true
+                            overallSyncedToken = requestAccountKey.session
                             curriculumIsLoading = false
                             curriculumLoaded = true
                         }
@@ -588,6 +742,7 @@ fun GradesRoute() {
                                  val carried = carryDetails(cachedOverall + overallGrades + semesterGrades + cachedSemesterGrades, resultGrades)
                                  overallGrades = carried
                                  overallLoaded = true
+                                 overallSyncedToken = requestAccountKey.session
                                  overallStats = GradesLogic.calculateStats(carried, gpa, credits, count)
                                  saveOverallLocal(context, carried)
 
@@ -612,7 +767,7 @@ fun GradesRoute() {
                                  val workList = carried.toMutableList()
                                  if (missingJxb || missingExamNature || hasCorruptedOrMissingRetakeJxb) {
                                      // 融合：后台用 N305007「全部」通道覆盖同课程的明细，未出分的课程保持原样
-                                     fetchAllSemestersGrades(school) { allMerged ->
+                                     fetchAllSemestersGrades(school) { allMerged, _, _ ->
                                          if (allMerged.isEmpty()) { fetchOverallGradeDetails(school); return@fetchAllSemestersGrades }
                                          val mergedByCode = LinkedHashMap<String, GradeItemUi>()
                                          val mergedByName = LinkedHashMap<String, GradeItemUi>()
@@ -676,7 +831,7 @@ fun GradesRoute() {
     }
 
     // Logic for Exam Schedule（双通道：考试时间查询 + 考试信息查询，按课程名合并）
-    fun loadExamSchedule() {
+    fun loadExamSchedule(allowAuthRetry: Boolean = true) {
         if (isDemoMode) {
             examList = DemoData.exams()
             examsLoaded = true
@@ -687,7 +842,7 @@ fun GradesRoute() {
         val school = userManager.currentSchool
         val requestSemester = examSemester
         if (!com.buct.course.manager.SyncSettings.enabled(context)) {
-            val local = loadExamsLocal(context)
+            val local = loadExamsLocal(context, requestSemester)
             examList = local ?: emptyList()
             if (local == null) com.buct.course.ui.system.GlassToaster.show("在线同步未开启，暂无本地考试数据，请到设置页开启「在线同步」")
             examsLoaded = true
@@ -696,11 +851,7 @@ fun GradesRoute() {
         }
         if (school != null && !examIsLoading && requestSemester.isNotEmpty()) {
             val requestAccountKey = requests.begin("exams")
-            val cachedExams = loadExamsLocal(context).orEmpty()
-            if (cachedExams.isNotEmpty() && examList.isEmpty()) {
-                examList = cachedExams
-                examsLoaded = true
-            }
+            hydrateExamCache(requestSemester)
 
             examIsLoading = true
 
@@ -715,13 +866,34 @@ fun GradesRoute() {
 
             val collected = java.util.Collections.synchronizedList(mutableListOf<ExamItemUi>())
             val anyExamCallSucceeded = java.util.concurrent.atomic.AtomicBoolean(false)
+            val hitAuthExpired = java.util.concurrent.atomic.AtomicBoolean(false)
             val semesterRemaining = java.util.concurrent.atomic.AtomicInteger(targetSemesters.size.coerceAtLeast(1))
 
             fun finishAll() {
                 if (semesterRemaining.decrementAndGet() > 0) return
-                if (!anyExamCallSucceeded.get() && collected.isEmpty()) {
+                if (!anyExamCallSucceeded.get()) {
                     runOnUiThreadForAccount(requestAccountKey) {
                         examIsLoading = false
+                    }
+                    if (hitAuthExpired.get()) {
+                        recoverCookieAndRetry(
+                            expectedSession = requestAccountKey.session,
+                            allowRetry = allowAuthRetry,
+                            onRecovered = {
+                                examIsLoading = false
+                                loadExamSchedule(allowAuthRetry = false)
+                            },
+                            onFailed = { msg ->
+                                runOnUiThread {
+                                    examIsLoading = false
+                                    GlassToaster.show("登录已过期（$msg），当前展示历史缓存")
+                                }
+                            }
+                        )
+                    } else if (examList.isNotEmpty()) {
+                        runOnUiThreadForAccount(requestAccountKey) {
+                            GlassToaster.show("刷新考试安排失败，当前展示历史缓存")
+                        }
                     }
                     return
                 }
@@ -730,9 +902,10 @@ fun GradesRoute() {
                     examIsLoading = false
                     examList = merged
                     examsLoaded = true
+                    examsSyncedKey = requestAccountKey.session to requestSemester
                 }
                 com.buct.course.ui.screen.ExamScheduleSharedCache.examList = merged
-                com.buct.course.ui.screen.ExamScheduleSharedCache.examSemester = examSemester
+                com.buct.course.ui.screen.ExamScheduleSharedCache.examSemester = requestSemester
                 com.buct.course.ui.screen.ExamScheduleSharedCache.updatedAt = System.currentTimeMillis()
                 // 持久化考试数据，供桌面小组件读取
                 runCatching {
@@ -750,10 +923,10 @@ fun GradesRoute() {
                     context.getSharedPreferences("exam_cache", android.content.Context.MODE_PRIVATE)
                         .edit()
                         .putString("exams", jsonArr.toString())
-                        .putString("semester", examSemester)
+                        .putString("semester", requestSemester)
                         .putLong("updatedAt", System.currentTimeMillis())
                         .apply()
-                    saveExamsLocal(context, merged)
+                    saveExamsLocal(context, requestSemester, merged)
                 }
             }
 
@@ -787,7 +960,7 @@ fun GradesRoute() {
                     override fun onResponse(call: Call, response: Response) {
                         val json = response.body?.string() ?: ""
                         if (isLoginPageHtml(json)) {
-                            CourseApiClient.getInstance().notifyCookieExpired(requestAccountKey.session)
+                            hitAuthExpired.set(true)
                             tryFinish()
                             return
                         }
@@ -808,7 +981,7 @@ fun GradesRoute() {
                     override fun onResponse(call: Call, response: Response) {
                         val json = response.body?.string() ?: ""
                         if (isLoginPageHtml(json)) {
-                            CourseApiClient.getInstance().notifyCookieExpired(requestAccountKey.session)
+                            hitAuthExpired.set(true)
                             tryFinish()
                             return
                         }
@@ -822,6 +995,14 @@ fun GradesRoute() {
         }
     }
 
+    fun refreshCurrentTab(allowAuthRetry: Boolean) {
+        when (currentTab) {
+            0 -> loadSemesterGrades(allowAuthRetry = allowAuthRetry)
+            1, 2 -> loadOverallGrades(allowAuthRetry = allowAuthRetry)
+            else -> loadExamSchedule(allowAuthRetry = allowAuthRetry)
+        }
+    }
+
     LaunchedEffect(session.token) {
         requests.cancel("overall")
         requests.cancel("exams")
@@ -829,9 +1010,22 @@ fun GradesRoute() {
         curriculumIsLoading = false
         examIsLoading = false
     }
-    LaunchedEffect(currentTab, examSemester, session.token) {
-        if ((currentTab == 1 && !overallLoaded) || (currentTab == 2 && !curriculumLoaded)) loadOverallGrades()
-        if (currentTab == 3 && !examsLoaded) loadExamSchedule()
+    LaunchedEffect(currentTab, examSemester, session.token, session.expired) {
+        if (currentTab == 1 || currentTab == 2) hydrateOverallCache()
+        if (currentTab == 3 && examSemester.isNotEmpty()) hydrateExamCache(examSemester)
+        val syncOn = com.buct.course.manager.SyncSettings.enabled(context)
+        if (!syncOn) {
+            if ((currentTab == 1 && !overallLoaded) || (currentTab == 2 && !curriculumLoaded)) loadOverallGrades(allowAuthRetry = false)
+            if (currentTab == 3 && !examsLoaded && examSemester.isNotEmpty()) loadExamSchedule(allowAuthRetry = false)
+            return@LaunchedEffect
+        }
+        if (session.expired) return@LaunchedEffect
+        if ((currentTab == 1 || currentTab == 2) && overallSyncedToken != session.token) {
+            loadOverallGrades(allowAuthRetry = true)
+        }
+        if (currentTab == 3 && examSemester.isNotEmpty() && examsSyncedKey != (session.token to examSemester)) {
+            loadExamSchedule(allowAuthRetry = true)
+        }
     }
 
     com.buct.course.ui.system.ReportPageContent(
@@ -884,9 +1078,32 @@ fun GradesRoute() {
         },
         onRefresh = {
             when (currentTab) {
-                0 -> loadSemesterGrades()
-                1, 2 -> loadOverallGrades()
-                else -> loadExamSchedule()
+                0 -> if (currentSemester.isNotEmpty()) hydrateSemesterCache(currentSemester)
+                1, 2 -> hydrateOverallCache()
+                else -> if (examSemester.isNotEmpty()) hydrateExamCache(examSemester)
+            }
+            if (!isDemoMode && session.expired && com.buct.course.utils.SessionRenewer.canRenew()) {
+                when (currentTab) {
+                    0 -> semesterIsLoading = true
+                    1, 2 -> { overallIsLoading = true; curriculumIsLoading = true }
+                    else -> examIsLoading = true
+                }
+                com.buct.course.utils.SessionRepair.repair(context) { outcome ->
+                    runOnUiThread {
+                        when (currentTab) {
+                            0 -> semesterIsLoading = false
+                            1, 2 -> { overallIsLoading = false; curriculumIsLoading = false }
+                            else -> examIsLoading = false
+                        }
+                        if (outcome.ok) {
+                            refreshCurrentTab(allowAuthRetry = false)
+                        } else {
+                            GlassToaster.show("刷新登录失败（${outcome.message ?: "请重试"}），当前展示历史缓存")
+                        }
+                    }
+                }
+            } else {
+                refreshCurrentTab(allowAuthRetry = true)
             }
         },
         curriculumNodes = curriculumNodes,
@@ -1539,8 +1756,9 @@ private object GradesLogic {
         }
         val displayCredits = if (earnedTotalCredits > 0) String.format("%.1f", earnedTotalCredits) else String.format("%.1f", baseCredits)
         val displayCount = if (grades.isNotEmpty()) grades.size else baseCount
+        val weightedAvg = com.buct.course.ui.screen.semesterWeightedAverageScore(grades)
 
-        return OverallStatsUi(displayGPA, displayCredits, displayCount, excellent, good, medium, pass, notGraded, fail)
+        return OverallStatsUi(displayGPA, displayCredits, displayCount, excellent, good, medium, pass, notGraded, fail, weightedAvg)
     }
 
     private fun getOptString(obj: JSONObject, vararg keys: String): String {
@@ -1708,7 +1926,17 @@ private fun loadOverallLocal(context: android.content.Context): List<GradeItemUi
     val arr = org.json.JSONArray(raw); return (0 until arr.length()).map { gradeFromJson(arr.getJSONObject(it)) }
 }
 
-private fun saveExamsLocal(context: android.content.Context, list: List<ExamItemUi>) {
+private fun saveOverallGpaLocal(context: android.content.Context, gpa: String) {
+    if (gpa.isBlank()) return
+    com.buct.course.manager.LocalStore.save(context, "overall_gpa_${UserManager.getInstance().currentAccountStorageKey}.txt", gpa.trim())
+}
+
+private fun loadOverallGpaLocal(context: android.content.Context): String {
+    return com.buct.course.manager.LocalStore.load(context, "overall_gpa_${UserManager.getInstance().currentAccountStorageKey}.txt")
+        ?.trim().orEmpty()
+}
+
+private fun saveExamsLocal(context: android.content.Context, semester: String, list: List<ExamItemUi>) {
     val arr = org.json.JSONArray()
     list.forEach { e ->
         arr.put(org.json.JSONObject().apply {
@@ -1716,19 +1944,29 @@ private fun saveExamsLocal(context: android.content.Context, list: List<ExamItem
             put("seatNumber", e.seatNumber); put("examName", e.examName); put("teacher", e.teacher)
         })
     }
-    com.buct.course.manager.LocalStore.save(context, "exams_${UserManager.getInstance().currentAccountStorageKey}.json", arr.toString())
+    val payload = arr.toString()
+    val account = UserManager.getInstance().currentAccountStorageKey
+    if (semester.isNotBlank()) {
+        com.buct.course.manager.LocalStore.save(context, "exams_${account}_$semester.json", payload)
+    }
+    com.buct.course.manager.LocalStore.save(context, "exams_${account}.json", payload)
 }
 
-private fun loadExamsLocal(context: android.content.Context): List<ExamItemUi>? {
-    val raw = com.buct.course.manager.LocalStore.load(context, "exams_${UserManager.getInstance().currentAccountStorageKey}.json") ?: return null
-    val arr = org.json.JSONArray(raw)
-    return (0 until arr.length()).map { i ->
-        val o = arr.getJSONObject(i)
-        ExamItemUi(
-            courseName = o.optString("courseName"), examTime = o.optString("examTime"), location = o.optString("location"),
-            seatNumber = o.optString("seatNumber"), examName = o.optString("examName"), teacher = o.optString("teacher")
-        )
-    }
+private fun loadExamsLocal(context: android.content.Context, semester: String = ""): List<ExamItemUi>? {
+    val account = UserManager.getInstance().currentAccountStorageKey
+    val raw = (if (semester.isNotBlank()) {
+        com.buct.course.manager.LocalStore.load(context, "exams_${account}_$semester.json")
+    } else null) ?: com.buct.course.manager.LocalStore.load(context, "exams_${account}.json") ?: return null
+    return runCatching {
+        val arr = org.json.JSONArray(raw)
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            ExamItemUi(
+                courseName = o.optString("courseName"), examTime = o.optString("examTime"), location = o.optString("location"),
+                seatNumber = o.optString("seatNumber"), examName = o.optString("examName"), teacher = o.optString("teacher")
+            )
+        }
+    }.getOrNull()
 }
 
 private fun saveCurriculumLocal(context: android.content.Context, nodes: List<CurriculumNodeUi>) {
