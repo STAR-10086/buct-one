@@ -85,6 +85,7 @@ fun SettingsScreen(
     onAccountManage: () -> Unit = {},
     savedAccountCount: Int = 0,
     onClearCache: () -> Unit,
+    onExportDiagnostics: () -> Unit = {},
     onCredits: () -> Unit,
     onCheckUpdate: () -> Unit = {},
     isCheckingUpdate: Boolean = false,
@@ -384,6 +385,14 @@ fun SettingsScreen(
                             onCheckedChange = onAnalyticsChange
                         )
                     }
+                )
+                SettingsRow(
+                    icon = Icons.Outlined.Notifications,
+                    iconTint = Color(0xFF5E5CE6),
+                    title = "导出诊断报告",
+                    subtitle = "生成脱敏问题报告，方便排查登录与同步异常",
+                    onClick = onExportDiagnostics,
+                    showDivider = true
                 )
                 SettingsRow(
                     icon = Icons.Outlined.Delete,

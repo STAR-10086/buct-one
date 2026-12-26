@@ -40,6 +40,7 @@ import com.buct.course.manager.AppearanceSettingsManager
 import com.buct.course.manager.StartupPagePreferences
 import com.buct.course.manager.UserManager
 import com.buct.course.network.CourseApiClient
+import com.buct.course.utils.DiagnosticReportExporter
 import com.buct.course.ui.screen.SettingsScreen
 import com.buct.course.update.UpdateDialog
 import com.buct.course.update.rememberUpdateState
@@ -106,6 +107,7 @@ fun SettingsRoute(
     var showSchoolDialog by remember { mutableStateOf(false) }
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var showCreditsDialog by remember { mutableStateOf(false) }
     var showStartupPageDialog by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val startupPagePreferences = remember(context) { StartupPagePreferences.from(context) }
@@ -346,6 +348,7 @@ fun SettingsRoute(
         },
         savedAccountCount = allAccounts.size,
         onClearCache = { showClearCacheDialog = true },
+        onExportDiagnostics = { showDiagnosticsDialog = true },
         onCredits = { showCreditsDialog = true },
         onCheckUpdate = { checkUpdates() },
         isCheckingUpdate = isCheckingUpdate,
@@ -527,6 +530,84 @@ fun SettingsRoute(
             },
             onDismiss = { showClearCacheDialog = false }
         )
+    }
+
+    if (showDiagnosticsDialog) {
+        SystemDialog(
+            onDismissRequest = { showDiagnosticsDialog = false },
+            title = {
+                Text(
+                    text = "导出诊断报告",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            confirmButton = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SystemPrimaryButton(
+                        text = "导出并分享",
+                        onClick = {
+                            scope.launch {
+                                val file = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        DiagnosticReportExporter.exportToFile(context)
+                                    }
+                                }.getOrNull()
+                                if (file != null) {
+                                    showDiagnosticsDialog = false
+                                    runCatching {
+                                        DiagnosticReportExporter.shareReportFile(context, file)
+                                    }.onFailure {
+                                        GlassToaster.show("分享诊断报告失败")
+                                    }
+                                } else {
+                                    GlassToaster.show("导出诊断报告失败")
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    SystemSecondaryButton(
+                        text = "复制报告",
+                        onClick = {
+                            scope.launch {
+                                val report = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        DiagnosticReportExporter.buildReport(context)
+                                    }
+                                }.getOrNull()
+                                if (report != null) {
+                                    DiagnosticReportExporter.copyToClipboard(context, report)
+                                    GlassToaster.show("诊断报告已复制")
+                                    showDiagnosticsDialog = false
+                                } else {
+                                    GlassToaster.show("生成诊断报告失败")
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            dismissButton = {
+                SystemSecondaryButton(
+                    text = "取消",
+                    onClick = { showDiagnosticsDialog = false },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        ) {
+            Text(
+                text = "报告包含应用版本、设备与系统信息、网络类型、登录模式、模块同步状态摘要和最近脱敏诊断日志，用于排查登录与同步异常。\n\n学号、姓名、密码、Cookie/Token 以及成绩、课表、余额、邮箱正文等个人信息和业务数据都会被脱敏或排除，不会写入报告。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 20.sp
+            )
+        }
     }
     
     if (showCreditsDialog) {

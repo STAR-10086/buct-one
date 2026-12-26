@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.buct.course.manager.SyncSettings
 import com.buct.course.manager.UserManager
+import com.buct.one.data.session.DiagnosticLog
 import com.buct.one.data.session.SidPortalSessionVault
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,6 +22,7 @@ internal object SsoSilentRelogin {
 
     private val reloginMutex = Mutex()
     private const val FAILURE_COOLDOWN_MS = 30_000L
+    private const val TAG = "SsoSilentRelogin"
 
     @Volatile
     private var lastFailureAtMs: Long = 0L
@@ -56,29 +58,46 @@ internal object SsoSilentRelogin {
         val app = context.applicationContext
         val latestSid = SidPortalSessionVault.readCookies(app).first
         if (latestSid.isNotBlank() && latestSid != sidSnapshotBefore) {
+            DiagnosticLog.i(TAG, "统一身份认证 sid 已由其他流程刷新，跳过静默重登")
             lastFailureAtMs = 0L
             return@withLock true
         }
         val now = SystemClock.elapsedRealtime()
         if (!bypassCooldown && lastFailureAtMs > 0L && now - lastFailureAtMs < FAILURE_COOLDOWN_MS) {
+            val remainingMs = FAILURE_COOLDOWN_MS - (now - lastFailureAtMs)
+            DiagnosticLog.w(TAG, "静默重登处于失败冷却期，跳过本次尝试（剩余 ${remainingMs}ms）")
             return@withLock false
         }
-        if (!SyncSettings.enabled(app)) return@withLock false
+        if (!SyncSettings.enabled(app)) {
+            DiagnosticLog.i(TAG, "在线同步已关闭，跳过静默重登")
+            return@withLock false
+        }
         val user = UserManager.getInstance().apply { init(app) }
-        if (user.isDemoMode) return@withLock false
+        if (user.isDemoMode) {
+            DiagnosticLog.i(TAG, "演示模式跳过静默重登")
+            return@withLock false
+        }
         val username = user.username.ifBlank { user.studentId.orEmpty() }
         val password = user.accountPassword
-        if (username.isBlank() || password.isNullOrEmpty()) return@withLock false
+        if (username.isBlank() || password.isNullOrEmpty()) {
+            DiagnosticLog.w(TAG, "缺少已保存的账号或密码，无法静默重登")
+            return@withLock false
+        }
 
+        DiagnosticLog.i(TAG, "开始静默重登统一身份认证")
         val passwordChars = password.toCharArray()
         val ok = try {
-            runCatching { performLogin(username, passwordChars) }.getOrDefault(false)
+            runCatching { performLogin(username, passwordChars) }
+                .onFailure { DiagnosticLog.e(TAG, "静默重登抛出异常", it) }
+                .getOrDefault(false)
         } finally {
             passwordChars.fill('\u0000')
         }
         if (ok) {
+            DiagnosticLog.i(TAG, "静默重登成功")
             lastFailureAtMs = 0L
         } else {
+            DiagnosticLog.w(TAG, "静默重登失败")
             lastFailureAtMs = SystemClock.elapsedRealtime()
         }
         ok

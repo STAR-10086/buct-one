@@ -6,6 +6,7 @@ import android.util.Log;
 import com.buct.course.model.SchoolConfig;
 import com.buct.course.model.Course;
 import com.buct.course.network.CourseApiClient;
+import com.buct.one.data.session.DiagnosticLog;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
@@ -284,6 +285,7 @@ public class UserManager {
             isLoggedIn = prefs.getBoolean(KEY_LOGGED_IN, false);
             studentName = prefs.getString(KEY_STUDENT_NAME, "");
             studentId = prefs.getString(KEY_STUDENT_ID, "");
+            DiagnosticLog.INSTANCE.registerSensitive(studentName, studentId);
             savedCookie = prefs.getString(KEY_COOKIE, "");
 
             String schoolId = prefs.getString(KEY_CURRENT_SCHOOL_ID, "");
@@ -702,6 +704,7 @@ public class UserManager {
         currentSchool = school;
         studentName = record.studentName != null ? record.studentName : "";
         studentId = record.studentId != null ? record.studentId : "";
+        DiagnosticLog.INSTANCE.registerSensitive(studentName, studentId);
         savedCookie = record.cookie != null ? record.cookie : "";
         currentAccountKey = record.key != null ? record.key : "";
         isLoggedIn = true;

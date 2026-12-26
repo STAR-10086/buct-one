@@ -17,6 +17,7 @@ import com.buct.one.data.model.TheolResourcePage
 import com.buct.one.data.model.TheolSnapshot
 import com.buct.one.data.model.TheolTestDetail
 import com.buct.one.data.model.TheolTestItem
+import com.buct.one.data.session.DiagnosticLog
 import com.buct.one.data.session.SidPortalSessionVault
 import com.buct.one.data.source.theol.TheolClient
 import com.buct.one.data.source.theol.TheolParser
@@ -38,6 +39,8 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+private const val DIAG_TAG = "TheolSyncService"
 
 /**
  * 北化在线（THEOL）与本地待办同步服务。
@@ -102,7 +105,10 @@ class TheolSyncService private constructor(
             if (ok) persistEncryptedSession()
             ok
         }
-        if (!relogined) return false
+        if (!relogined) {
+            DiagnosticLog.w(DIAG_TAG, "自动静默重登失败，北化在线会话未建立")
+            return false
+        }
         restoreEncryptedSession()
         return client.isSessionRecentlyVerified() || client.ensureSessionActive(forceSso = true)
     }
@@ -123,10 +129,14 @@ class TheolSyncService private constructor(
                 // 每次同步前检查加密库是否有来自教务登录页的最新凭证
                 restoreEncryptedSession()
                 val probedReminder = client.probeReminderHtml()
+                if (probedReminder == null) {
+                    DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 返回 null，尝试自动重登恢复北化在线会话")
+                }
                 if (probedReminder == null &&
                     !ensureSessionActiveWithAutoRelogin(forceSso = true, bypassCooldown = userInitiated)
                 ) {
-                    val failed = store.commitFailure("北化在线会话未建立，请重新登录教务系统或点击右上角登录", TheolParser.PARSER_VERSION)
+                    DiagnosticLog.w(DIAG_TAG, "自动重登失败，北化在线会话未建立")
+                    val failed = recordCommitFailure("北化在线会话未建立，请重新登录教务系统或点击右上角登录", TheolParser.PARSER_VERSION)
                     _theolState.value = failed
                     return@withLock Result.failure(IllegalStateException(failed.lastError))
                 }
@@ -153,7 +163,7 @@ class TheolSyncService private constructor(
                 val committed = commitMergedPhase1(phase.snapshot)
                 Result.success(committed)
             } catch (e: Exception) {
-                val failed = store.commitFailure(e.message ?: "同步失败", TheolParser.PARSER_VERSION)
+                val failed = recordCommitFailure(e.message ?: "同步失败", TheolParser.PARSER_VERSION)
                 _theolState.value = failed
                 Result.failure(e)
             } finally {
@@ -182,7 +192,7 @@ class TheolSyncService private constructor(
                     val loginResult = client.loginWithCredentials(username, passwordChars)
                     if (loginResult.isFailure) {
                         val msg = loginResult.exceptionOrNull()?.message ?: "北化在线登录失败"
-                        val failed = store.commitFailure(msg, TheolParser.PARSER_VERSION)
+                        val failed = recordCommitFailure(msg, TheolParser.PARSER_VERSION)
                         _theolState.value = failed
                         return@withLock Result.failure(loginResult.exceptionOrNull() ?: IllegalStateException(msg))
                     }
@@ -193,7 +203,7 @@ class TheolSyncService private constructor(
                     val committed = commitMergedPhase1(phase.snapshot)
                     Result.success(committed)
                 } catch (e: Exception) {
-                    val failed = store.commitFailure(e.message ?: "同步失败", TheolParser.PARSER_VERSION)
+                    val failed = recordCommitFailure(e.message ?: "同步失败", TheolParser.PARSER_VERSION)
                     _theolState.value = failed
                     Result.failure(e)
                 } finally {
@@ -209,6 +219,11 @@ class TheolSyncService private constructor(
             }
             phase1Result
         }
+
+    private fun recordCommitFailure(reason: String, parserVersion: Int): DomainSlice<TheolSnapshot> {
+        DiagnosticLog.w(DIAG_TAG, "commitFailure: ${DiagnosticLog.redact(reason)}")
+        return store.commitFailure(reason, parserVersion)
+    }
 
     private fun commitMergedPhase1(phase1Snapshot: TheolSnapshot): DomainSlice<TheolSnapshot> {
         val complete = phase1Snapshot.failedCourseCount == 0

@@ -16,6 +16,7 @@ import com.buct.one.data.model.TheolResourcePage
 import com.buct.one.data.model.TheolSnapshot
 import com.buct.one.data.model.TheolTestDetail
 import com.buct.one.data.model.TheolTestItem
+import com.buct.one.data.session.DiagnosticLog
 import okhttp3.Cookie
 import okhttp3.FormBody
 import okhttp3.HttpUrl
@@ -80,6 +81,7 @@ class TheolClient {
         private const val MAX_ATTACHMENT_BYTES = 200L * 1024L * 1024L
         private const val ATTACHMENT_CACHE_LIMIT_BYTES = 120L * 1024L * 1024L
         private const val ATTACHMENT_CACHE_TARGET_BYTES = 96L * 1024L * 1024L
+        private const val DIAG_TAG = "TheolClient"
 
         private val EXT_MIME_MAP = mapOf(
             "pdf" to "application/pdf",
@@ -224,11 +226,20 @@ class TheolClient {
             .get()
             .build()
         noRedirectClient.newCall(req).execute().use { resp ->
-            if (resp.code != 200) return null
+            if (resp.code != 200) {
+                DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 失败: HTTP ${resp.code} @ ${DiagnosticLog.redactUrl(MEOL_REMINDER_URL)}")
+                return null
+            }
             val finalUrl = resp.request.url
-            if (!finalUrl.host.equals("course.buct.edu.cn", ignoreCase = true)) return null
+            if (!finalUrl.host.equals("course.buct.edu.cn", ignoreCase = true)) {
+                DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 跳转到非预期域名: ${DiagnosticLog.redactUrl(finalUrl.toString())}")
+                return null
+            }
             val html = decodeResponseBody(resp)
-            if (TheolParser.isPermissionDeniedOrExpired(html)) return null
+            if (TheolParser.isPermissionDeniedOrExpired(html)) {
+                DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 检测到会话过期/无权限页面: ${DiagnosticLog.redactUrl(finalUrl.toString())}")
+                return null
+            }
             lastSessionVerifiedAt = System.currentTimeMillis()
             return html
         }
@@ -418,6 +429,14 @@ class TheolClient {
     }
 
     private class SessionExpiredSignal(message: String) : IOException(message)
+
+    private fun sessionExpired(reason: String, contextUrl: String? = null): Nothing {
+        val suffix = contextUrl?.takeIf { it.isNotBlank() }
+            ?.let { " @ ${DiagnosticLog.redactUrl(it)}" }
+            .orEmpty()
+        DiagnosticLog.w(DIAG_TAG, "SessionExpiredSignal: ${DiagnosticLog.redact(reason)}$suffix")
+        throw SessionExpiredSignal(reason)
+    }
 
     /** 在服务端 Tomcat HttpSession 中激活当前课程上下文，防止直达作业详情/提交页报 Permission Denied */
     fun enterCourseContext(
@@ -1016,7 +1035,7 @@ class TheolClient {
         val referer = "$MEOL_BASE/meol/jpk/course/layout/newpage/index.jsp?courseId=$lid"
         val testHtml = fetchHtml(url, referer)
         if (TheolParser.isPermissionDeniedOrExpired(testHtml)) {
-            throw SessionExpiredSignal("课程会话已过期")
+            sessionExpired("课程会话已过期", url)
         }
         return TheolParser.parseTestList(testHtml, lid, courseName, MEOL_BASE)
     }
@@ -1030,7 +1049,7 @@ class TheolClient {
         if (TheolParser.isPermissionDeniedOrExpired(courseHtml)) {
             activeCourseLid = ""
             activeCourseActivatedAt = 0L
-            throw SessionExpiredSignal("课程会话已过期")
+            sessionExpired("课程会话已过期", courseHomeUrl)
         }
         activeCourseLid = cleanLid
         activeCourseActivatedAt = System.currentTimeMillis()
@@ -1056,7 +1075,7 @@ class TheolClient {
             if (TheolParser.isPermissionDeniedOrExpired(courseHtml)) {
                 activeCourseLid = ""
                 activeCourseActivatedAt = 0L
-                throw SessionExpiredSignal("课程会话已过期")
+                sessionExpired("课程会话已过期", courseHomeUrl)
             }
             activeCourseLid = cleanLid
             activeCourseActivatedAt = System.currentTimeMillis()
@@ -1103,7 +1122,7 @@ class TheolClient {
             if (TheolParser.isPermissionDeniedOrExpired(html)) {
                 activeCourseLid = ""
                 activeCourseActivatedAt = 0L
-                throw SessionExpiredSignal("课程会话已过期")
+                sessionExpired("课程会话已过期", courseHomeUrl)
             }
             activeCourseLid = cleanLid
             activeCourseActivatedAt = System.currentTimeMillis()
@@ -1136,7 +1155,7 @@ class TheolClient {
         val directHtml = runCatching { fetchHtml(directRootUrl, courseHomeUrl) }.getOrNull()
         if (directHtml != null) {
             if (TheolParser.isPermissionDeniedOrExpired(directHtml)) {
-                throw SessionExpiredSignal("课程会话已过期")
+                sessionExpired("课程会话已过期", directRootUrl)
             }
             val directParsed = TheolParser.parseResourceList(
                 html = directHtml,
@@ -1206,7 +1225,7 @@ class TheolClient {
         for (hop in 0..2) {
             val html = fetchHtml(currentUrl, currentReferer)
             if (TheolParser.isPermissionDeniedOrExpired(html)) {
-                throw SessionExpiredSignal("课程会话已过期")
+                sessionExpired("课程会话已过期", currentUrl)
             }
             val parsed = TheolParser.parseResourceList(
                 html = html,
@@ -1269,7 +1288,7 @@ class TheolClient {
                     val location = resp.header("Location").orEmpty()
                     val next = normalizeUrl(current.url, location) ?: return@use
                     if (next.contains("login", ignoreCase = true)) {
-                        throw SessionExpiredSignal("课程会话已过期")
+                        sessionExpired("课程会话已过期", next)
                     }
                     if (isAllowedHomeworkUrl(next) && visited.add(next)) {
                         queue.addFirst(QueueEntry(next, current.url, current.depth + 1))
@@ -1279,7 +1298,7 @@ class TheolClient {
                 if (!resp.isSuccessful) return@use
                 val html = decodeResponseBody(resp)
                 if (TheolParser.isPermissionDeniedOrExpired(html)) {
-                    throw SessionExpiredSignal("课程会话已过期")
+                    sessionExpired("课程会话已过期", current.url)
                 }
 
                 // 单次 Jsoup 解析同时供作业抽取与子栏目发现使用，避免重复 parse
@@ -1541,7 +1560,7 @@ class TheolClient {
                 else -> resolved
             }
             if (isMeolLoginUrl(safeUrl)) {
-                throw SessionExpiredSignal("北化在线会话已过期，请刷新或重新登录")
+                sessionExpired("北化在线会话已过期，请刷新或重新登录", safeUrl.toString())
             }
             currentReq = Request.Builder()
                 .url(safeUrl)
