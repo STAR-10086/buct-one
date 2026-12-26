@@ -26,7 +26,7 @@ import java.util.TimeZone
  * 改动解析逻辑时必须将 PARSER_VERSION + 1。
  */
 object TheolParser {
-    const val PARSER_VERSION = 7
+    const val PARSER_VERSION = 8
     const val BASE_URL = "https://course.buct.edu.cn"
     private const val COURSE_HOME_PATH = "/meol/jpk/course/layout/newpage/index.jsp"
     private val COURSE_ONCLICK_ID_REGEX = Regex("""(?:courseId|lid)\s*=\s*(\d+)""")
@@ -407,18 +407,27 @@ object TheolParser {
         )
     }
 
-    /** 判断页面是否因登录超时、权限拒绝或跳转统一认证页导致无法访问内容 */
-    fun isPermissionDeniedOrExpired(html: String): Boolean {
+    /** 判断页面是否因登录超时、未登录或跳转统一认证页导致会话失效 */
+    fun isSessionExpired(html: String): Boolean {
         val lower = html.lowercase(Locale.ROOT)
-        return lower.contains("permission denied") ||
-            html.contains("登录时间超时") ||
+        return html.contains("登录时间超时") ||
             html.contains("请重新登录") ||
             html.contains("用户身份错误") ||
             html.contains("您尚未登录") ||
-            html.contains("只有注册用户才可以提交错误报告") ||
             lower.contains("type=\"password\"") ||
             html.contains("login-page-flowkey")
     }
+
+    /** 判断页面是否提示单课/单栏目无访问权限（不代表整个登录会话失效） */
+    fun isPermissionDenied(html: String): Boolean {
+        val lower = html.lowercase(Locale.ROOT)
+        return lower.contains("permission denied") ||
+            html.contains("只有注册用户才可以提交错误报告")
+    }
+
+    /** 判断页面是否因登录超时、权限拒绝或跳转统一认证页导致无法访问内容 */
+    fun isPermissionDeniedOrExpired(html: String): Boolean =
+        isSessionExpired(html) || isPermissionDenied(html)
 
     /** 解析单个作业详情页（任务说明、截止时间、评分、发布人与附件链接） */
     fun parseHomeworkDetail(

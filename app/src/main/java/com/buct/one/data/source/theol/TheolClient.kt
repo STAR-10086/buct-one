@@ -804,11 +804,21 @@ class TheolClient {
     ): PendingPhaseResult {
         val reminderHtml = prefetchedReminderHtml
             ?.takeIf { !TheolParser.isPermissionDeniedOrExpired(it) }
-            ?: fetchHtml(MEOL_REMINDER_URL, MEOL_WELCOME_HOME).also { html ->
+            ?: run {
+                val html = try {
+                    fetchHtml(MEOL_REMINDER_URL, MEOL_WELCOME_HOME)
+                } catch (e: IOException) {
+                    val isTimeout = e is java.net.SocketTimeoutException ||
+                        e.message?.contains("timeout", ignoreCase = true) == true
+                    if (!isTimeout) throw e
+                    DiagnosticLog.w(DIAG_TAG, "reminder 请求超时，重试一次: ${DiagnosticLog.redact(e.message ?: "timeout")}")
+                    fetchHtml(MEOL_REMINDER_URL, MEOL_WELCOME_HOME)
+                }
                 if (TheolParser.isPermissionDeniedOrExpired(html)) {
                     throw IOException("北化在线会话已过期，请重新登录")
                 }
                 lastSessionVerifiedAt = System.currentTimeMillis()
+                html
             }
 
         val (pendingHwCourses, pendingTestCourses) = TheolParser.parsePendingCourses(reminderHtml, MEOL_BASE)
@@ -827,7 +837,19 @@ class TheolClient {
         invalidateCourseContext()
         for (course in pendingHwCourses) {
             try {
-                val items = walkHomeworkPages(course.url, course.lid, course.courseName, nowMillis)
+                val courseHomeUrl = "$MEOL_BASE/meol/jpk/course/layout/newpage/index.jsp?courseId=${URLEncoder.encode(course.lid, "UTF-8")}"
+                if (!enterCourseContext(course.lid, touchHomework = false)) {
+                    DiagnosticLog.w(DIAG_TAG, "进入课程上下文失败，跳过待办作业抓取: ${DiagnosticLog.redactUrl(courseHomeUrl)}")
+                    failedCourses++
+                    continue
+                }
+                val items = walkHomeworkPages(
+                    startUrl = course.url,
+                    lid = course.lid,
+                    courseName = course.courseName,
+                    nowMillis = nowMillis,
+                    initialReferer = courseHomeUrl
+                )
                 for (hw in items) {
                     if (seenHwIds.add(hw.hwtid)) {
                         allHomeworks.add(hw)
@@ -857,6 +879,7 @@ class TheolClient {
             }
         } else {
             val pool = Executors.newFixedThreadPool(minOf(3, pendingTestCourses.size))
+            var abortedBySession = false
             try {
                 val futures = pendingTestCourses.map { course ->
                     pool.submit(Callable {
@@ -872,12 +895,15 @@ class TheolClient {
                         }
                     } catch (e: java.util.concurrent.ExecutionException) {
                         val cause = e.cause
-                        if (cause is SessionExpiredSignal) throw cause
+                        if (cause is SessionExpiredSignal) {
+                            abortedBySession = true
+                            throw cause
+                        }
                         failedCourses++
                     }
                 }
             } finally {
-                pool.shutdown()
+                if (abortedBySession) pool.shutdownNow() else pool.shutdown()
             }
         }
 
@@ -1255,7 +1281,8 @@ class TheolClient {
         courseName: String,
         nowMillis: Long,
         maxPages: Int = MAX_COURSE_PAGES,
-        followOnlyHomeworkAndPaging: Boolean = false
+        followOnlyHomeworkAndPaging: Boolean = false,
+        initialReferer: String = "$MEOL_BASE/"
     ): List<TheolHomeworkItem> {
         data class QueueEntry(val url: String, val referer: String, val depth: Int)
 
@@ -1267,7 +1294,7 @@ class TheolClient {
 
         val normalizedStart = normalizeUrl(MEOL_BASE, startUrl) ?: return emptyList()
         if (!isAllowedHomeworkUrl(normalizedStart)) return emptyList()
-        queue.addLast(QueueEntry(normalizedStart, "$MEOL_BASE/", 0))
+        queue.addLast(QueueEntry(normalizedStart, initialReferer, 0))
         visited.add(normalizedStart)
 
         var fetched = 0
@@ -1297,8 +1324,12 @@ class TheolClient {
                 }
                 if (!resp.isSuccessful) return@use
                 val html = decodeResponseBody(resp)
-                if (TheolParser.isPermissionDeniedOrExpired(html)) {
+                if (TheolParser.isSessionExpired(html)) {
                     sessionExpired("课程会话已过期", current.url)
+                }
+                if (TheolParser.isPermissionDenied(html)) {
+                    DiagnosticLog.w(DIAG_TAG, "跳过无权限作业页面: ${DiagnosticLog.redactUrl(current.url)}")
+                    return@use
                 }
 
                 // 单次 Jsoup 解析同时供作业抽取与子栏目发现使用，避免重复 parse
