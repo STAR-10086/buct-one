@@ -2962,6 +2962,7 @@ private fun RenderMediumModuleCard(
                     }
                     MediumBottomActionPill(text = "发放流水与学费 ›")
                 } else {
+                    val topGroup = summary.itemGroups.firstOrNull()
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(
                             text = "¥ ${formatFinanceFen(summary.totalNetFen)}",
@@ -2973,7 +2974,7 @@ private fun RenderMediumModuleCard(
                         Text(
                             text = latest?.let {
                                 "近笔：${it.itemName} +¥${formatFinanceFen(it.netAmountFen)}"
-                            } ?: "伙食补贴 ${summary.mealSubsidyCount}笔 · 暂无发放",
+                            } ?: "已同步 · 暂无发放流水",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,
@@ -2981,10 +2982,12 @@ private fun RenderMediumModuleCard(
                         )
                     }
                     MediumBottomActionPill(
-                        text = if (summary.unpaidFeeFen > 0L) {
-                            "待缴 ¥${formatFinanceFen(summary.unpaidFeeFen)} · 共${summary.totalCount}笔 ›"
-                        } else {
-                            "餐补 ¥${formatFinanceFen(summary.mealSubsidyFen)} · 共${summary.totalCount}笔 ›"
+                        text = when {
+                            summary.unpaidFeeFen > 0L ->
+                                "待缴 ¥${formatFinanceFen(summary.unpaidFeeFen)} · 共${summary.totalCount}笔 ›"
+                            topGroup != null ->
+                                "${topGroup.itemName} ${topGroup.count}笔 · 共${summary.totalCount}笔 ›"
+                            else -> "发放流水与学费 ›"
                         }
                     )
                 }
@@ -4278,6 +4281,9 @@ private fun RenderLargeModuleCard(
                         FinanceActivity.launch(context)
                     }
                 } else {
+                    val topGroupsLine = summary.itemGroups.take(2)
+                        .joinToString(" · ") { "${it.itemName} ¥${formatFinanceFen(it.totalNetFen)}" }
+                        .ifBlank { "暂无发放流水" }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -4290,7 +4296,7 @@ private fun RenderLargeModuleCard(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "餐补 ¥${formatFinanceFen(summary.mealSubsidyFen)} · 奖助 ¥${formatFinanceFen(summary.scholarshipAndGrantFen)}",
+                                text = topGroupsLine,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -4304,7 +4310,7 @@ private fun RenderLargeModuleCard(
                                 color = if (summary.unpaidFeeFen > 0L) Color(0xFFFF9500) else Color(0xFF34C759)
                             )
                             Text(
-                                text = "伙食补贴 ${summary.mealSubsidyCount} 笔",
+                                text = "共 ${summary.totalCount} 笔发放",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

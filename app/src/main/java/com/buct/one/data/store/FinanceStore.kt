@@ -3,13 +3,12 @@ package com.buct.one.data.store
 import android.content.Context
 import com.buct.one.data.model.DomainSlice
 import com.buct.one.data.model.FinanceFeeRecord
-import com.buct.one.data.model.FinancePayoutCategory
 import com.buct.one.data.model.FinancePayoutRecord
 import com.buct.one.data.model.FinanceProfile
 import com.buct.one.data.model.FinanceSnapshot
 import com.buct.one.data.model.Provenance
 import com.buct.one.data.model.RefreshState
-import com.buct.one.data.model.classifyFinancePayout
+import com.buct.one.data.model.cleanFinanceFeeItemName
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -172,7 +171,11 @@ class FinanceStore(private val rootDir: File) {
                     put("netAmountFen", rec.netAmountFen)
                     put("recordDate", rec.recordDate)
                     put("maskedBankAccount", rec.maskedBankAccount)
-                    put("category", rec.category.name)
+                    put("summaryText", rec.summaryText)
+                    put("departmentName", rec.departmentName)
+                    put("projectName", rec.projectName)
+                    put("voucherDate", rec.voucherDate)
+                    put("remark", rec.remark)
                 })
             }
         })
@@ -185,6 +188,7 @@ class FinanceStore(private val rootDir: File) {
                     put("paidFen", fee.paidFen)
                     put("waivedFen", fee.waivedFen)
                     put("unpaidFen", fee.unpaidFen)
+                    put("refundFen", fee.refundFen)
                 })
             }
         })
@@ -211,23 +215,23 @@ class FinanceStore(private val rootDir: File) {
         val payouts = ArrayList<FinancePayoutRecord>(payoutsArr.length())
         for (i in 0 until payoutsArr.length()) {
             val item = payoutsArr.optJSONObject(i) ?: continue
-            val itemName = item.optString("itemName", "")
-            val category = runCatching {
-                FinancePayoutCategory.valueOf(item.optString("category", ""))
-            }.getOrElse { classifyFinancePayout(itemName) }
             payouts.add(
                 FinancePayoutRecord(
                     id = item.optString("id", ""),
                     year = item.optInt("year", 0),
                     month = item.optInt("month", 0),
                     serialNo = item.optString("serialNo", ""),
-                    itemName = itemName,
+                    itemName = item.optString("itemName", ""),
                     grossAmountFen = item.optLong("grossAmountFen", 0L),
                     taxFen = item.optLong("taxFen", 0L),
                     netAmountFen = item.optLong("netAmountFen", 0L),
                     recordDate = item.optString("recordDate", ""),
                     maskedBankAccount = item.optString("maskedBankAccount", ""),
-                    category = category
+                    summaryText = item.optString("summaryText", ""),
+                    departmentName = item.optString("departmentName", ""),
+                    projectName = item.optString("projectName", ""),
+                    voucherDate = item.optString("voucherDate", ""),
+                    remark = item.optString("remark", "")
                 )
             )
         }
@@ -239,11 +243,12 @@ class FinanceStore(private val rootDir: File) {
             fees.add(
                 FinanceFeeRecord(
                     periodName = item.optString("periodName", ""),
-                    itemName = item.optString("itemName", ""),
+                    itemName = cleanFinanceFeeItemName(item.optString("itemName", "")),
                     shouldPayFen = item.optLong("shouldPayFen", 0L),
                     paidFen = item.optLong("paidFen", 0L),
                     waivedFen = item.optLong("waivedFen", 0L),
-                    unpaidFen = item.optLong("unpaidFen", 0L)
+                    unpaidFen = item.optLong("unpaidFen", 0L),
+                    refundFen = item.optLong("refundFen", 0L)
                 )
             )
         }

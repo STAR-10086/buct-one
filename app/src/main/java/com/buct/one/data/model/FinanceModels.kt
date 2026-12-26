@@ -3,17 +3,10 @@ package com.buct.one.data.model
 /**
  * 北化财务系统（cwmh.buct.edu.cn / cwcx.buct.edu.cn）领域数据模型。
  *
- * 严格遵循包依赖规范：model/ 零 import，绝不包含身份证号等高敏原始字段；
- * 所有金额统一以「分」（Long）表示，避免浮点精度误差；银行卡号仅保留末 4 位脱敏展示。
+ * 严格遵循包依赖规范：model/ 零 import，绝不包含身份证号（sfzh）等高敏原始字段；
+ * 所有金额统一以「分」（Long）表示，避免浮点精度误差；银行卡号仅保留末 4 位脱敏展示；
+ * 所有发放项目均按财务系统原始 `ffxmmc` 名称真实聚合展示，不做主观关键词猜测分类。
  */
-enum class FinancePayoutCategory(val label: String) {
-    MEAL_SUBSIDY("伙食补贴"),
-    SCHOLARSHIP("奖学金"),
-    GRANT("助学金"),
-    WORK_STUDY("勤工助学"),
-    OTHER("其他发放")
-}
-
 data class FinanceProfile(
     val name: String = "",
     val studentId: String = "",
@@ -36,7 +29,11 @@ data class FinancePayoutRecord(
     val netAmountFen: Long,
     val recordDate: String,
     val maskedBankAccount: String = "",
-    val category: FinancePayoutCategory = classifyFinancePayout(itemName)
+    val summaryText: String = "",
+    val departmentName: String = "",
+    val projectName: String = "",
+    val voucherDate: String = "",
+    val remark: String = ""
 )
 
 data class FinanceFeeRecord(
@@ -45,7 +42,8 @@ data class FinanceFeeRecord(
     val shouldPayFen: Long,
     val paidFen: Long,
     val waivedFen: Long,
-    val unpaidFen: Long
+    val unpaidFen: Long,
+    val refundFen: Long = 0L
 )
 
 data class FinanceSnapshot(
@@ -62,35 +60,33 @@ data class FinanceSnapshot(
             profile.studentId.isBlank() && profile.name.isBlank()
 }
 
+data class FinanceItemGroupStat(
+    val itemName: String,
+    val count: Int,
+    val totalNetFen: Long
+)
+
 data class FinanceSummaryStats(
     val totalNetFen: Long,
     val totalCount: Int,
-    val mealSubsidyFen: Long,
-    val mealSubsidyCount: Int,
-    val scholarshipAndGrantFen: Long,
-    val scholarshipAndGrantCount: Int,
-    val workStudyAndOtherFen: Long,
-    val workStudyAndOtherCount: Int,
+    val itemGroups: List<FinanceItemGroupStat>,
     val unpaidFeeFen: Long,
     val unpaidFeeCount: Int,
-    val totalPaidFeeFen: Long
+    val totalPaidFeeFen: Long,
+    val totalRefundFeeFen: Long
 )
 
-fun classifyFinancePayout(itemName: String): FinancePayoutCategory {
-    val text = itemName.trim()
-    return when {
-        text.contains("伙食") || text.contains("餐补") || text.contains("副食") || text.contains("生活补贴") ->
-            FinancePayoutCategory.MEAL_SUBSIDY
-        text.contains("奖学") || text.contains("奖金") || text.contains("评优") || text.contains("竞赛奖") ->
-            FinancePayoutCategory.SCHOLARSHIP
-        text.contains("助学") || text.contains("困难") || text.contains("资助") || text.contains("减免") ||
-            text.contains("励志") || text.contains("临时补助") || text.contains("路费补助") ->
-            FinancePayoutCategory.GRANT
-        text.contains("勤工") || text.contains("助管") || text.contains("助研") || text.contains("助教") ||
-            text.contains("劳务") || text.contains("津贴") ->
-            FinancePayoutCategory.WORK_STUDY
-        else -> FinancePayoutCategory.OTHER
+fun cleanFinanceFeeItemName(raw: String): String {
+    val trimmed = raw.trim()
+    val slashIdx = trimmed.indexOf('/')
+    if (slashIdx in 1..6) {
+        val prefix = trimmed.substring(0, slashIdx)
+        val rest = trimmed.substring(slashIdx + 1).trim()
+        if (prefix.all { it.isDigit() } && rest.isNotEmpty()) {
+            return rest
+        }
     }
+    return trimmed
 }
 
 fun maskBankAccount(raw: String): String {
@@ -109,6 +105,27 @@ fun formatFinanceFen(fen: Long): String {
     return if (negative) "-$yuan.$centsText" else "$yuan.$centsText"
 }
 
+fun formatFinanceRecordTime(year: Int, month: Int, recordDate: String): String {
+    val cleanDate = recordDate.trim()
+        .replace(Regex("""[T\s]00:00:00(?:\.0+)?$"""), "")
+    val ymText = when {
+        year > 0 && month > 0 -> "${year}年${month}月"
+        year > 0 -> "${year}年"
+        else -> ""
+    }
+    if (cleanDate.isBlank()) return ymText.ifBlank { "发放记录" }
+    if (ymText.isBlank()) return cleanDate
+
+    val dateMatch = Regex("""(20\d{2}|19\d{2})[-/.年](\d{1,2})""").find(cleanDate)
+    val dateYear = dateMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val dateMonth = dateMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+    return if (dateYear == year && (month <= 0 || dateMonth == month)) {
+        cleanDate
+    } else {
+        "$ymText · 入账 $cleanDate"
+    }
+}
+
 fun computeFinanceSummary(
     snapshot: FinanceSnapshot,
     yearFilter: Int? = null
@@ -120,37 +137,33 @@ fun computeFinanceSummary(
     }
 
     var totalNet = 0L
-    var mealFen = 0L
-    var mealCount = 0
-    var schGrantFen = 0L
-    var schGrantCount = 0
-    var otherFen = 0L
-    var otherCount = 0
+    val groupCounts = LinkedHashMap<String, Int>()
+    val groupAmounts = LinkedHashMap<String, Long>()
 
     for (rec in filteredPayouts) {
         val amount = rec.netAmountFen
         totalNet += amount
-        when (rec.category) {
-            FinancePayoutCategory.MEAL_SUBSIDY -> {
-                mealFen += amount
-                mealCount++
-            }
-            FinancePayoutCategory.SCHOLARSHIP,
-            FinancePayoutCategory.GRANT -> {
-                schGrantFen += amount
-                schGrantCount++
-            }
-            FinancePayoutCategory.WORK_STUDY,
-            FinancePayoutCategory.OTHER -> {
-                otherFen += amount
-                otherCount++
-            }
-        }
+        val key = rec.itemName.ifBlank { "财务发放" }
+        groupCounts[key] = (groupCounts[key] ?: 0) + 1
+        groupAmounts[key] = (groupAmounts[key] ?: 0L) + amount
     }
+
+    val itemGroups = groupCounts.keys.map { name ->
+        FinanceItemGroupStat(
+            itemName = name,
+            count = groupCounts[name] ?: 0,
+            totalNetFen = groupAmounts[name] ?: 0L
+        )
+    }.sortedWith(
+        compareByDescending<FinanceItemGroupStat> { it.totalNetFen }
+            .thenByDescending { it.count }
+            .thenBy { it.itemName }
+    )
 
     var unpaidFen = 0L
     var unpaidCount = 0
     var paidFeeFen = 0L
+    var refundFeeFen = 0L
     for (fee in snapshot.fees) {
         if (fee.unpaidFen > 0L) {
             unpaidFen += fee.unpaidFen
@@ -159,19 +172,18 @@ fun computeFinanceSummary(
         if (fee.paidFen > 0L) {
             paidFeeFen += fee.paidFen
         }
+        if (fee.refundFen > 0L) {
+            refundFeeFen += fee.refundFen
+        }
     }
 
     return FinanceSummaryStats(
         totalNetFen = totalNet,
         totalCount = filteredPayouts.size,
-        mealSubsidyFen = mealFen,
-        mealSubsidyCount = mealCount,
-        scholarshipAndGrantFen = schGrantFen,
-        scholarshipAndGrantCount = schGrantCount,
-        workStudyAndOtherFen = otherFen,
-        workStudyAndOtherCount = otherCount,
+        itemGroups = itemGroups,
         unpaidFeeFen = unpaidFen,
         unpaidFeeCount = unpaidCount,
-        totalPaidFeeFen = paidFeeFen
+        totalPaidFeeFen = paidFeeFen,
+        totalRefundFeeFen = refundFeeFen
     )
 }

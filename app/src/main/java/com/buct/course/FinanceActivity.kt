@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -81,13 +81,13 @@ import com.buct.course.ui.system.glassBorderColor
 import com.buct.course.ui.system.glassSurfaceColor
 import com.buct.course.ui.theme.CourseSelectorTheme
 import com.buct.one.data.model.FinanceFeeRecord
-import com.buct.one.data.model.FinancePayoutCategory
 import com.buct.one.data.model.FinancePayoutRecord
 import com.buct.one.data.model.FinanceSnapshot
 import com.buct.one.data.model.FinanceSummaryStats
 import com.buct.one.data.model.RefreshState
 import com.buct.one.data.model.computeFinanceSummary
 import com.buct.one.data.model.formatFinanceFen
+import com.buct.one.data.model.formatFinanceRecordTime
 import com.buct.one.data.sync.FinanceSyncService
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -98,7 +98,7 @@ import java.util.Locale
  * 北化财务系统（cwmh.buct.edu.cn / cwcx.buct.edu.cn）独立 Activity。
  *
  * 支持跨 Activity 系统级预测性返回手势；复用 sidportal 统一身份认证，校内直连、校外自动走 WebVPN，
- * 展示奖助学金、月度伙食补贴（如 68 元/月）、勤工助学等发放流水与学费缴纳状态。
+ * 严格按财务系统真实返回的发放项目（ffxmmc）与学费项目（sfxmmc）进行动态聚合、筛选与展示。
  */
 class FinanceActivity : ComponentActivity() {
 
@@ -149,7 +149,7 @@ private fun FinanceScreen(
     val syncing by service.syncing.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(initialTab) } // 0=发放流水 1=学费缴纳
-    var selectedCategoryName by rememberSaveable { mutableStateOf("") } // ""=全部
+    var selectedItemName by rememberSaveable { mutableStateOf("") } // ""=全部真实项目
     var selectedYear by rememberSaveable { mutableIntStateOf(0) } // 0=全部年份
     var expandedRecordId by remember { mutableStateOf<String?>(null) }
     var showLoginDialog by rememberSaveable { mutableStateOf(false) }
@@ -186,7 +186,7 @@ private fun FinanceScreen(
     val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.CHINA) }
     val subtitle = when {
         syncing -> "正在同步财务系统数据…"
-        slice.provenance.refreshState == RefreshState.NEVER -> "奖助学金 · 伙食补贴 · 学费缴纳"
+        slice.provenance.refreshState == RefreshState.NEVER -> "发放流水 · 奖助补贴 · 学费缴纳"
         slice.provenance.refreshState == RefreshState.FAILED_FALLBACK ->
             "刷新失败，展示历史快照 · ${timeFmt.format(Date(slice.provenance.capturedAt))}"
         slice.provenance.refreshState == RefreshState.EMPTY_CONFIRMED ->
@@ -203,20 +203,26 @@ private fun FinanceScreen(
             .orEmpty()
     }
     val activeYearFilter = selectedYear.takeIf { it > 0 && it in years }
-    val activeCategory = remember(selectedCategoryName) {
-        if (selectedCategoryName.isBlank()) null
-        else runCatching { FinancePayoutCategory.valueOf(selectedCategoryName) }.getOrNull()
-    }
 
     val summary = remember(snapshot, activeYearFilter) {
         snapshot?.let { computeFinanceSummary(it, yearFilter = activeYearFilter) }
     }
 
-    val filteredPayouts = remember(snapshot, activeYearFilter, activeCategory) {
+    val yearScopedPayouts = remember(snapshot, activeYearFilter) {
         snapshot?.payouts.orEmpty().filter { rec ->
-            (activeYearFilter == null || rec.year == activeYearFilter) &&
-                (activeCategory == null || rec.category == activeCategory)
+            activeYearFilter == null || rec.year == activeYearFilter
         }
+    }
+    val itemGroups = summary?.itemGroups.orEmpty()
+    val activeItemFilter = selectedItemName.takeIf { sel ->
+        sel.isNotBlank() && itemGroups.any { it.itemName == sel }
+    }
+    val filteredPayouts = remember(yearScopedPayouts, activeItemFilter) {
+        if (activeItemFilter == null) yearScopedPayouts
+        else yearScopedPayouts.filter { it.itemName == activeItemFilter }
+    }
+    val filteredTotalFen = remember(filteredPayouts) {
+        filteredPayouts.sumOf { it.netAmountFen }
     }
 
     fun triggerRefresh() {
@@ -276,7 +282,7 @@ private fun FinanceScreen(
                 item {
                     SystemEmptyState(
                         title = "尚未同步财务数据",
-                        message = "免密复用统一身份认证，校内直连、校外自动走 WebVPN，可查询奖助学金、每月伙食补贴发放流水与学费缴纳记录。",
+                        message = "免密复用统一身份认证，校内直连、校外自动走 WebVPN，可查询各项奖助与补贴发放流水及学费缴纳记录。",
                         icon = Icons.Outlined.AccountBalanceWallet,
                         action = {
                             Column(
@@ -307,7 +313,12 @@ private fun FinanceScreen(
                         FinanceSummaryHeroCard(
                             snapshot = snapshot,
                             summary = summary,
-                            activeYear = activeYearFilter
+                            activeYear = activeYearFilter,
+                            onSelectItemName = { itemName ->
+                                selectedTab = 0
+                                selectedItemName = itemName.orEmpty()
+                            },
+                            onOpenFeesTab = { selectedTab = 1 }
                         )
                     }
                 }
@@ -325,46 +336,70 @@ private fun FinanceScreen(
                 }
 
                 if (selectedTab == 0) {
-                    item {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                GlassFilterChip(
-                                    label = "全部",
-                                    selected = activeCategory == null,
-                                    onClick = { selectedCategoryName = "" }
-                                )
-                                FinancePayoutCategory.entries.forEach { cat ->
-                                    GlassFilterChip(
-                                        label = cat.label,
-                                        selected = activeCategory == cat,
-                                        onClick = { selectedCategoryName = cat.name }
-                                    )
-                                }
-                            }
-                            if (years.size > 1) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    GlassFilterChip(
-                                        label = "全部年份",
-                                        selected = activeYearFilter == null,
-                                        onClick = { selectedYear = 0 }
-                                    )
-                                    years.forEach { year ->
+                    if (itemGroups.size > 1 || years.size > 1) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (itemGroups.size > 1) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         GlassFilterChip(
-                                            label = "${year}年",
-                                            selected = activeYearFilter == year,
-                                            onClick = { selectedYear = year }
+                                            label = "全部 (${yearScopedPayouts.size})",
+                                            selected = activeItemFilter == null,
+                                            onClick = { selectedItemName = "" }
+                                        )
+                                        itemGroups.forEach { group ->
+                                            GlassFilterChip(
+                                                label = "${group.itemName} (${group.count})",
+                                                selected = activeItemFilter == group.itemName,
+                                                onClick = { selectedItemName = group.itemName }
+                                            )
+                                        }
+                                    }
+                                }
+                                if (years.size > 1) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        GlassFilterChip(
+                                            label = "全部年份",
+                                            selected = activeYearFilter == null,
+                                            onClick = { selectedYear = 0 }
+                                        )
+                                        years.forEach { year ->
+                                            GlassFilterChip(
+                                                label = "${year}年",
+                                                selected = activeYearFilter == year,
+                                                onClick = { selectedYear = year }
+                                            )
+                                        }
+                                    }
+                                }
+                                if ((activeItemFilter != null || activeYearFilter != null) && filteredPayouts.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 4.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "当前筛选：${filteredPayouts.size} 笔",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = "实发小计 ¥ ${formatFinanceFen(filteredTotalFen)}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.primary
                                         )
                                     }
                                 }
@@ -378,12 +413,15 @@ private fun FinanceScreen(
                                 text = if (snapshot.payouts.isEmpty()) {
                                     "财务系统当前未返回发放流水记录。"
                                 } else {
-                                    "当前筛选条件下暂无发放流水，切换分类或年份查看全部记录。"
+                                    "当前筛选条件下暂无发放流水，切换项目或年份查看全部记录。"
                                 }
                             )
                         }
                     } else {
-                        items(filteredPayouts, key = { it.id }) { record ->
+                        itemsIndexed(
+                            items = filteredPayouts,
+                            key = { index, rec -> "$index|${rec.id}" }
+                        ) { _, record ->
                             FinancePayoutRow(
                                 record = record,
                                 expanded = expandedRecordId == record.id,
@@ -406,10 +444,10 @@ private fun FinanceScreen(
                             FinanceHintCard(text = "财务系统当前未返回学费/住宿费缴纳记录。")
                         }
                     } else {
-                        items(
+                        itemsIndexed(
                             items = snapshot.fees,
-                            key = { "${it.periodName}|${it.itemName}|${it.shouldPayFen}|${it.paidFen}" }
-                        ) { fee ->
+                            key = { index, fee -> "$index|${fee.periodName}|${fee.itemName}|${fee.shouldPayFen}|${fee.paidFen}" }
+                        ) { _, fee ->
                             FinanceFeeRow(fee = fee)
                         }
                     }
@@ -505,18 +543,59 @@ private fun FinanceErrorBanner(
     }
 }
 
+private data class HeroMetricSpec(
+    val label: String,
+    val value: String,
+    val color: Color,
+    val onClick: () -> Unit
+)
+
 @Composable
 private fun FinanceSummaryHeroCard(
     snapshot: FinanceSnapshot,
     summary: FinanceSummaryStats,
-    activeYear: Int?
+    activeYear: Int?,
+    onSelectItemName: (String?) -> Unit,
+    onOpenFeesTab: () -> Unit
 ) {
     val shape = RoundedCornerShape(22.dp)
     val green = Color(0xFF34C759)
     val amber = Color(0xFFFF9500)
-    val periodLabel = activeYear?.let { "${it}年实发合计" } ?: "累计实发合计"
+    val periodLabel = activeYear?.let { "${it}年实发合计 (${summary.totalCount}笔)" }
+        ?: "累计实发合计 (${summary.totalCount}笔)"
     val feeStatusText = if (summary.unpaidFeeFen > 0L) "待缴 ¥${formatFinanceFen(summary.unpaidFeeFen)}" else "无欠费"
     val feeStatusColor = if (summary.unpaidFeeFen > 0L) amber else green
+
+    // 严格按后端真实返回的发放项目（ffxmmc）汇总前 3 项 + 1 格学费状态，零主观猜测分类
+    val topGroups = summary.itemGroups.take(3)
+    val metricCells = buildList {
+        topGroups.forEachIndexed { idx, group ->
+            add(
+                HeroMetricSpec(
+                    label = "${group.itemName} (${group.count}笔)",
+                    value = "¥ ${formatFinanceFen(group.totalNetFen)}",
+                    color = when (idx) {
+                        0 -> green
+                        1 -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                    onClick = { onSelectItemName(group.itemName) }
+                )
+            )
+        }
+        add(
+            HeroMetricSpec(
+                label = if (summary.unpaidFeeFen > 0L) "待缴学费 (${summary.unpaidFeeCount}项)" else "已缴学费合计",
+                value = if (summary.unpaidFeeFen > 0L) {
+                    "¥ ${formatFinanceFen(summary.unpaidFeeFen)}"
+                } else {
+                    "¥ ${formatFinanceFen(summary.totalPaidFeeFen)}"
+                },
+                color = if (summary.unpaidFeeFen > 0L) amber else MaterialTheme.colorScheme.onSurface,
+                onClick = onOpenFeesTab
+            )
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -569,6 +648,7 @@ private fun FinanceSummaryHeroCard(
                 modifier = Modifier
                     .clip(RoundedCornerShape(999.dp))
                     .background(feeStatusColor.copy(alpha = 0.15f))
+                    .clickable(onClick = onOpenFeesTab)
                     .padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
                 Text(
@@ -579,44 +659,21 @@ private fun FinanceSummaryHeroCard(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            FinanceMetricCell(
-                label = "伙食补贴 (${summary.mealSubsidyCount}笔)",
-                value = "¥ ${formatFinanceFen(summary.mealSubsidyFen)}",
-                valueColor = green,
-                modifier = Modifier.weight(1f)
-            )
-            FinanceMetricCell(
-                label = "奖助学金 (${summary.scholarshipAndGrantCount}笔)",
-                value = "¥ ${formatFinanceFen(summary.scholarshipAndGrantFen)}",
-                valueColor = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            FinanceMetricCell(
-                label = "勤工及其他 (${summary.workStudyAndOtherCount}笔)",
-                value = "¥ ${formatFinanceFen(summary.workStudyAndOtherFen)}",
-                valueColor = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f)
-            )
-            FinanceMetricCell(
-                label = if (summary.unpaidFeeFen > 0L) "待缴学费 (${summary.unpaidFeeCount}项)" else "已缴学费合计",
-                value = if (summary.unpaidFeeFen > 0L) {
-                    "¥ ${formatFinanceFen(summary.unpaidFeeFen)}"
-                } else {
-                    "¥ ${formatFinanceFen(summary.totalPaidFeeFen)}"
-                },
-                valueColor = if (summary.unpaidFeeFen > 0L) amber else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f)
-            )
+        metricCells.chunked(2).forEach { rowCells ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                rowCells.forEach { cell ->
+                    FinanceMetricCell(
+                        label = cell.label,
+                        value = cell.value,
+                        valueColor = cell.color,
+                        onClick = cell.onClick,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
         }
 
         val profile = snapshot.profile
@@ -643,6 +700,7 @@ private fun FinanceMetricCell(
     label: String,
     value: String,
     valueColor: Color,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(14.dp)
@@ -650,6 +708,7 @@ private fun FinanceMetricCell(
         modifier = modifier
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
@@ -677,19 +736,13 @@ private fun FinancePayoutRow(
     onToggleExpand: () -> Unit
 ) {
     val shape = RoundedCornerShape(16.dp)
-    val badgeColor = categoryAccentColor(record.category)
     val amountColor = if (record.netAmountFen >= 0L) Color(0xFF34C759) else MaterialTheme.colorScheme.error
-    val timeLabel = buildString {
-        if (record.year > 0 && record.month > 0) {
-            append("${record.year}年${record.month}月")
-        } else if (record.year > 0) {
-            append("${record.year}年")
-        }
-        if (record.recordDate.isNotBlank()) {
-            if (isNotEmpty()) append(" · ")
-            append(record.recordDate)
-        }
-    }.ifBlank { "发放记录" }
+    val timeLabel = formatFinanceRecordTime(record.year, record.month, record.recordDate)
+    val subLine = buildList {
+        add(timeLabel)
+        if (record.departmentName.isNotBlank()) add(record.departmentName)
+        else if (record.summaryText.isNotBlank()) add(record.summaryText)
+    }.joinToString(" · ")
 
     Column(
         modifier = Modifier
@@ -716,38 +769,19 @@ private fun FinancePayoutRow(
                 Icon(
                     imageVector = Icons.Outlined.ReceiptLong,
                     contentDescription = null,
-                    tint = badgeColor,
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp)
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = record.itemName,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(badgeColor.copy(alpha = 0.14f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = record.category.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = badgeColor,
-                                maxLines = 1
-                            )
-                        }
-                    }
                     Text(
-                        text = timeLabel,
+                        text = record.itemName,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subLine,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -797,9 +831,28 @@ private fun FinancePayoutRow(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
+                if (record.summaryText.isNotBlank()) {
+                    Text(
+                        text = "摘要：${record.summaryText}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (record.projectName.isNotBlank()) {
+                    Text(
+                        text = "经费项目：${record.projectName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 val extraParts = buildList {
+                    if (record.departmentName.isNotBlank()) add("部门：${record.departmentName}")
+                    if (record.voucherDate.isNotBlank() && record.voucherDate != record.recordDate) {
+                        add("凭证日期：${record.voucherDate}")
+                    }
                     if (record.serialNo.isNotBlank()) add("流水号：${record.serialNo}")
                     if (record.maskedBankAccount.isNotBlank()) add("入账卡：${record.maskedBankAccount}")
+                    if (record.remark.isNotBlank()) add("备注：${record.remark}")
                 }
                 if (extraParts.isNotEmpty()) {
                     Text(
@@ -888,6 +941,13 @@ private fun FinanceFeeRow(fee: FinanceFeeRecord) {
                     color = MaterialTheme.colorScheme.primary
                 )
             }
+            if (fee.refundFen > 0L) {
+                Text(
+                    text = "退费 ¥${formatFinanceFen(fee.refundFen)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF34C759)
+                )
+            }
         }
     }
 }
@@ -909,15 +969,6 @@ private fun FinanceHintCard(text: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
-}
-
-@Composable
-private fun categoryAccentColor(category: FinancePayoutCategory): Color = when (category) {
-    FinancePayoutCategory.MEAL_SUBSIDY -> Color(0xFF34C759)
-    FinancePayoutCategory.SCHOLARSHIP -> Color(0xFF0A84FF)
-    FinancePayoutCategory.GRANT -> Color(0xFFFF9500)
-    FinancePayoutCategory.WORK_STUDY -> Color(0xFFAF52DE)
-    FinancePayoutCategory.OTHER -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
 @Composable

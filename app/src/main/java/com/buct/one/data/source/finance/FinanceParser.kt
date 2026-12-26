@@ -3,7 +3,7 @@ package com.buct.one.data.source.finance
 import com.buct.one.data.model.FinanceFeeRecord
 import com.buct.one.data.model.FinancePayoutRecord
 import com.buct.one.data.model.FinanceProfile
-import com.buct.one.data.model.classifyFinancePayout
+import com.buct.one.data.model.cleanFinanceFeeItemName
 import com.buct.one.data.model.maskBankAccount
 import okhttp3.HttpUrl
 import org.json.JSONArray
@@ -16,13 +16,14 @@ import java.util.Locale
 /**
  * 北化财务查询系统（cwmh.buct.edu.cn / cwcx.buct.edu.cn）纯函数响应解析器。
  *
- * 安全约束：
- * - 显式忽略学生档案中的 `sfzh`（身份证号）字段，绝不读取、存储或透传；
- * - 所有银行卡号（`yhzh`）在解析入口即调用 [maskBankAccount] 脱敏为 `****XXXX`；
+ * 安全与真实性约束：
+ * - 显式忽略学生档案及发放流水中返回的 `sfzh`（身份证号）字段，绝不读取、存储或透传；
+ * - 所有银行卡号（`yhzh` / `yhzh_`）在解析入口即脱敏为 `****XXXX`；
+ * - 严格按财务系统真实 `ffxmmc` / `sfxmmc` 展示，过滤 `iszj` 总计行，不做任何主观分类猜测；
  * - 金额统一采用 [BigDecimal] 精确转换为分（Long）。
  */
 internal object FinanceParser {
-    const val PARSER_VERSION = 1
+    const val PARSER_VERSION = 2
 
     data class SidPortalPageParams(
         val execution: String,
@@ -188,24 +189,41 @@ internal object FinanceParser {
         )
     }
 
+    /**
+     * 解析 `getStudentSRCX`（学生收入查询）与 `getStudentLWFFXX`（劳务发放信息）分页响应。
+     */
     fun parsePayoutPage(rawJson: String): PagedResult<FinancePayoutRecord> {
         val root = runCatching { JSONObject(rawJson) }.getOrNull()
             ?: return PagedResult(emptyList(), 0)
         val (arr, total) = extractArrayAndTotal(root)
         val result = ArrayList<FinancePayoutRecord>(arr.length())
+        val baseIdCounts = HashMap<String, Int>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
+            if (isTotalSummaryRow(item)) continue
+
+            val projectName = cleanField(item.optString("xmmc", ""))
             val itemName = cleanField(item.optString("ffxmmc", ""))
-                .ifEmpty { cleanField(item.optString("xmmc", "")) }
+                .ifEmpty { cleanField(item.optString("ffxm", "")) }
+                .ifEmpty { projectName }
             val serialNo = cleanField(item.optString("lsh", ""))
-            val recordDate = cleanField(item.optString("lrrq", ""))
-                .ifEmpty { cleanField(item.optString("ffrq", "")) }
+            val recordDate = cleanDateField(
+                cleanField(item.optString("lrrq", ""))
+                    .ifEmpty { cleanField(item.optString("ffrq", "")) }
+            )
+            val voucherDate = cleanDateField(cleanField(item.optString("pzrq", "")))
+            val summaryText = cleanField(item.optString("zy", ""))
+            val departmentName = cleanField(item.optString("bmmc", ""))
+            val remark = cleanField(item.optString("bz", ""))
+
             val parsedYear = parseIntFlexible(item.opt("nian"))
                 .takeIf { it > 1900 }
-                ?: extractYearFromDate(recordDate)
+                ?: extractYearFromDate(recordDate).takeIf { it > 1900 }
+                ?: extractYearFromDate(voucherDate)
             val parsedMonth = parseIntFlexible(item.opt("yue"))
                 .takeIf { it in 1..12 }
-                ?: extractMonthFromDate(recordDate)
+                ?: extractMonthFromDate(recordDate).takeIf { it in 1..12 }
+                ?: extractMonthFromDate(voucherDate)
 
             val grossFen = parseYuanToFen(item.opt("je"))
             val taxFen = parseYuanToFen(item.opt("se"))
@@ -215,18 +233,25 @@ internal object FinanceParser {
             } else {
                 grossFen - taxFen
             }
-            val maskedCard = maskBankAccount(cleanField(item.optString("yhzh", "")))
+            // 严禁读取 sfzh；卡号优先从 yhzh 脱敏，若空则从 yhzh_ 提取末 4 位脱敏
+            val maskedCard = maskBankAccount(
+                cleanField(item.optString("yhzh", ""))
+                    .ifEmpty { cleanField(item.optString("yhzh_", "")) }
+            )
             if (itemName.isBlank() && grossFen == 0L && netFen == 0L && serialNo.isBlank()) {
                 continue
             }
             val displayName = itemName.ifBlank { "财务发放" }
-            val stableId = buildString {
+            val baseId = buildString {
                 append(parsedYear).append('-')
                 append(parsedMonth).append('-')
                 append(serialNo.ifBlank { "idx$i" }).append('-')
                 append(displayName).append('-')
                 append(netFen)
             }
+            val occ = (baseIdCounts[baseId] ?: 0) + 1
+            baseIdCounts[baseId] = occ
+            val stableId = if (occ == 1) baseId else "$baseId#$occ"
             result.add(
                 FinancePayoutRecord(
                     id = stableId,
@@ -239,7 +264,11 @@ internal object FinanceParser {
                     netAmountFen = netFen,
                     recordDate = recordDate,
                     maskedBankAccount = maskedCard,
-                    category = classifyFinancePayout(displayName)
+                    summaryText = summaryText,
+                    departmentName = departmentName,
+                    projectName = if (projectName == displayName) "" else projectName,
+                    voucherDate = voucherDate,
+                    remark = remark
                 )
             )
         }
@@ -253,18 +282,22 @@ internal object FinanceParser {
         val result = ArrayList<FinanceFeeRecord>(arr.length())
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
+            if (isTotalSummaryRow(item)) continue
+
             val periodName = cleanField(item.optString("sfqjmc", ""))
                 .ifEmpty { cleanField(item.optString("xn", "")) }
-            val itemName = cleanField(item.optString("sfxmmc", ""))
+            val rawItemName = cleanField(item.optString("sfxmmc", ""))
                 .ifEmpty { cleanField(item.optString("xmmc", "")) }
+            val itemName = cleanFinanceFeeItemName(rawItemName)
             val shouldPayFen = parseYuanToFen(item.opt("yjje"))
             val paidFen = parseYuanToFen(item.opt("sjje"))
+            val refundFen = parseYuanToFen(item.opt("tfje"))
             val waivedFen = parseYuanToFen(item.opt("jmje"))
             val rawUnpaid = item.opt("qfje")
             val unpaidFen = if (rawUnpaid != null && rawUnpaid != JSONObject.NULL && rawUnpaid.toString().isNotBlank()) {
                 parseYuanToFen(rawUnpaid)
             } else {
-                (shouldPayFen - paidFen - waivedFen).coerceAtLeast(0L)
+                (shouldPayFen - paidFen - waivedFen + refundFen).coerceAtLeast(0L)
             }
             if (periodName.isBlank() && itemName.isBlank() && shouldPayFen == 0L && paidFen == 0L) {
                 continue
@@ -276,7 +309,8 @@ internal object FinanceParser {
                     shouldPayFen = shouldPayFen,
                     paidFen = paidFen,
                     waivedFen = waivedFen,
-                    unpaidFen = unpaidFen
+                    unpaidFen = unpaidFen,
+                    refundFen = refundFen
                 )
             )
         }
@@ -299,6 +333,15 @@ internal object FinanceParser {
         )
     }
 
+    fun sortFees(items: List<FinanceFeeRecord>): List<FinanceFeeRecord> {
+        return items.sortedWith(
+            compareByDescending<FinanceFeeRecord> { extractYearFromDate(it.periodName) }
+                .thenByDescending { it.periodName }
+                .thenByDescending { it.unpaidFen > 0L }
+                .thenBy { it.itemName }
+        )
+    }
+
     fun parseYuanToFen(raw: Any?): Long {
         if (raw == null || raw == JSONObject.NULL) return 0L
         val cleaned = raw.toString()
@@ -316,6 +359,27 @@ internal object FinanceParser {
                 .setScale(0, RoundingMode.HALF_UP)
                 .longValueExact()
         }.getOrDefault(0L)
+    }
+
+    /**
+     * 过滤财务查询接口可能夹带的合计行（`iszj == 1` 或项目名为「合计/总计」），避免金额重复统计。
+     */
+    private fun isTotalSummaryRow(item: JSONObject): Boolean {
+        if (item.has("iszj") && !item.isNull("iszj")) {
+            val raw = item.opt("iszj")
+            when (raw) {
+                is Boolean -> if (raw) return true
+                is Number -> if (raw.toInt() != 0) return true
+                else -> {
+                    val text = raw?.toString()?.trim().orEmpty()
+                    if (text == "1" || text.equals("true", ignoreCase = true)) return true
+                }
+            }
+        }
+        val label = cleanField(item.optString("ffxmmc", ""))
+            .ifEmpty { cleanField(item.optString("sfxmmc", "")) }
+            .ifEmpty { cleanField(item.optString("sfqjmc", "")) }
+        return label == "合计" || label == "总计"
     }
 
     private fun extractSingleObject(root: JSONObject): JSONObject? {
@@ -387,5 +451,10 @@ internal object FinanceParser {
     private fun cleanField(raw: String): String {
         val trimmed = raw.trim()
         return if (trimmed.equals("null", ignoreCase = true)) "" else trimmed
+    }
+
+    private fun cleanDateField(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw.replace(Regex("""[T\s]00:00:00(?:\.0+)?$"""), "").trim()
     }
 }

@@ -323,6 +323,18 @@ internal class FinanceClient {
                 payoutTruncated = true
             }
         }
+        // 非阻断拉取劳务发放信息（getStudentLWFFXX），有记录时一并归入发放流水
+        runCatching {
+            val lwBody = buildUserIdBody()
+                .put("currentPage", 1)
+                .put("limit", PAGE_LIMIT)
+            val lwRaw = executeApiPost("/getStudentLWFFXX", lwBody)
+            val lwParsed = FinanceParser.parsePayoutPage(lwRaw)
+            if (lwParsed.items.isNotEmpty()) {
+                allPayouts.addAll(lwParsed.items)
+                payoutTotal += lwParsed.total
+            }
+        }
         val sortedPayouts = FinanceParser.sortAndDedupePayouts(allPayouts)
 
         val allFees = ArrayList<FinanceFeeRecord>()
@@ -349,12 +361,14 @@ internal class FinanceClient {
             }
         }
 
+        val sortedFees = FinanceParser.sortFees(allFees)
+
         FinanceSnapshot(
             profile = profile,
             payouts = sortedPayouts,
-            fees = allFees,
+            fees = sortedFees,
             payoutTotalCount = maxOf(payoutTotal, sortedPayouts.size),
-            feeTotalCount = maxOf(feeTotal, allFees.size),
+            feeTotalCount = maxOf(feeTotal, sortedFees.size),
             payoutTruncated = payoutTruncated,
             feeTruncated = feeTruncated
         )
