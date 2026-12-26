@@ -42,6 +42,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material.icons.outlined.Bolt
@@ -114,6 +115,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.buct.course.CampusNetActivity
 import com.buct.course.EcardActivity
 import com.buct.course.ElectricityActivity
+import com.buct.course.FinanceActivity
 import com.buct.course.MailActivity
 import com.buct.course.PortalActivity
 import com.buct.course.ScsActivity
@@ -154,17 +156,21 @@ import com.buct.one.data.model.TheolSnapshot
 import com.buct.one.data.model.TheolTestItem
 import com.buct.one.data.model.CampusNetSnapshot
 import com.buct.one.data.model.ElectricitySnapshot
+import com.buct.one.data.model.FinanceSnapshot
 import com.buct.one.data.model.TyglSnapshot
+import com.buct.one.data.model.computeFinanceSummary
 import com.buct.one.data.model.displayCampusNetTraffic
 import com.buct.one.data.model.electricityTargetBaseRoomName
 import com.buct.one.data.model.electricityTargetShortLabel
 import com.buct.one.data.model.formatCampusNetYuan
 import com.buct.one.data.model.formatElectricityPrimaryValue
 import com.buct.one.data.model.formatFenToYuan
+import com.buct.one.data.model.formatFinanceFen
 import com.buct.one.data.model.isLowElectricityBalance
 import com.buct.one.data.sync.CampusNetSyncService
 import com.buct.one.data.sync.CardSyncService
 import com.buct.one.data.sync.ElectricitySyncService
+import com.buct.one.data.sync.FinanceSyncService
 import com.buct.one.data.sync.MailSyncService
 import com.buct.one.data.sync.PortalSyncService
 import com.buct.one.data.sync.ScsSyncService
@@ -332,6 +338,15 @@ private enum class DashboardModuleId(
         icon = Icons.Outlined.MenuBook,
         defaultSize = CardSize.MEDIUM,
         defaultCol = 0,
+        defaultRow = 14
+    ),
+    FINANCE(
+        id = "finance",
+        title = "财务 · 奖助与补贴",
+        shortTitle = "财务奖助",
+        icon = Icons.Outlined.AccountBalanceWallet,
+        defaultSize = CardSize.MEDIUM,
+        defaultCol = 2,
         defaultRow = 14
     );
 
@@ -625,6 +640,9 @@ fun DashboardRoute(
     val campusNetService = remember(context) { CampusNetSyncService.getInstance(context) }
     val campusNetSlice by campusNetService.campusNetState.collectAsState()
     val campusNetSyncing by campusNetService.syncing.collectAsState()
+    val financeService = remember(context) { FinanceSyncService.getInstance(context) }
+    val financeSlice by financeService.financeState.collectAsState()
+    val financeSyncing by financeService.syncing.collectAsState()
 
     var showEmptyClassroomDialog by remember { mutableStateOf(false) }
     var emptyClassroomInitialCampus by remember { mutableIntStateOf(2) }
@@ -752,7 +770,7 @@ fun DashboardRoute(
     }
     val bottomInset = LocalAppOverlayBottomInset.current
     val scrollState = rememberScrollState()
-    val anySyncing = syncing || cardSyncing || sjcxSyncing || scsSyncing || tyglSyncing || mailSyncing || portalNewsSyncing || portalLibrarySyncing || electricitySyncing || campusNetSyncing
+    val anySyncing = syncing || cardSyncing || sjcxSyncing || scsSyncing || tyglSyncing || mailSyncing || portalNewsSyncing || portalLibrarySyncing || electricitySyncing || campusNetSyncing || financeSyncing
 
     val latestDraftState by rememberUpdatedState(draftConfigs)
 
@@ -844,6 +862,9 @@ fun DashboardRoute(
                                 scope.launch { electricityService.refresh() }
                             }
                             scope.launch { campusNetService.refresh() }
+                            if (financeService.canAutoSync()) {
+                                scope.launch { financeService.refresh(userInitiated = true) }
+                            }
                         }
                     )
                 }
@@ -1162,6 +1183,7 @@ fun DashboardRoute(
                                     electricitySlice = electricitySlice,
                                     electricityConsentAccepted = electricityConsentAccepted,
                                     campusNetSlice = campusNetSlice,
+                                    financeSlice = financeSlice,
                                     classroomSlot = classroomSlot,
                                     classroomDayLabel = classroomDayLabel,
                                     onNavigateTab = ::navigateToPageOrWarn,
@@ -1683,6 +1705,7 @@ private fun RenderModuleCard(
     electricitySlice: DomainSlice<ElectricitySnapshot>,
     electricityConsentAccepted: Boolean,
     campusNetSlice: DomainSlice<CampusNetSnapshot>,
+    financeSlice: DomainSlice<FinanceSnapshot>,
     classroomSlot: ClassroomSlot,
     classroomDayLabel: String,
     onNavigateTab: (StartupPage) -> Unit,
@@ -1710,6 +1733,7 @@ private fun RenderModuleCard(
             electricitySlice = electricitySlice,
             electricityConsentAccepted = electricityConsentAccepted,
             campusNetSlice = campusNetSlice,
+            financeSlice = financeSlice,
             classroomSlot = classroomSlot,
             classroomDayLabel = classroomDayLabel,
             onNavigateTab = onNavigateTab,
@@ -1737,6 +1761,7 @@ private fun RenderModuleCard(
             electricitySlice = electricitySlice,
             electricityConsentAccepted = electricityConsentAccepted,
             campusNetSlice = campusNetSlice,
+            financeSlice = financeSlice,
             classroomSlot = classroomSlot,
             classroomDayLabel = classroomDayLabel,
             onNavigateTab = onNavigateTab,
@@ -1762,6 +1787,7 @@ private fun RenderModuleCard(
                 electricitySlice = electricitySlice,
                 electricityConsentAccepted = electricityConsentAccepted,
                 campusNetSlice = campusNetSlice,
+                financeSlice = financeSlice,
                 classroomSlot = classroomSlot,
                 classroomDayLabel = classroomDayLabel,
                 onNavigateTab = onNavigateTab,
@@ -1805,6 +1831,7 @@ private fun buildCompactSummary(
     electricitySlice: DomainSlice<ElectricitySnapshot>,
     electricityConsentAccepted: Boolean,
     campusNetSlice: DomainSlice<CampusNetSnapshot>,
+    financeSlice: DomainSlice<FinanceSnapshot>,
     classroomSlot: ClassroomSlot,
     classroomDayLabel: String,
     onNavigateTab: (StartupPage) -> Unit,
@@ -2039,6 +2066,27 @@ private fun buildCompactSummary(
             TheolCourseActivity.launch(context)
         }
     }
+
+    DashboardModuleId.FINANCE -> {
+        val snap = financeSlice.data
+        val latest = snap?.payouts?.firstOrNull()
+        val summary = snap?.let { computeFinanceSummary(it) }
+        val valText = when {
+            snap == null -> "待同步"
+            summary != null && summary.totalCount > 0 -> "¥ ${formatFinanceFen(summary.totalNetFen)}"
+            else -> "暂无发放"
+        }
+        val miniText = when {
+            latest != null -> "+¥${formatFinanceFen(latest.netAmountFen)}"
+            snap != null -> "已同步"
+            else -> "奖助"
+        }
+        val sub = latest?.let { "${it.itemName} · ¥${formatFinanceFen(it.netAmountFen)}" }
+            ?: "奖助学金 · 伙食补贴 · 学费"
+        ModuleCompactSummary("财务奖助", valText, sub, miniText) {
+            FinanceActivity.launch(context)
+        }
+    }
 }
 
 private data class LibraryUrgentInfo(
@@ -2150,6 +2198,7 @@ private fun RenderMediumModuleCard(
     electricitySlice: DomainSlice<ElectricitySnapshot>,
     electricityConsentAccepted: Boolean,
     campusNetSlice: DomainSlice<CampusNetSnapshot>,
+    financeSlice: DomainSlice<FinanceSnapshot>,
     classroomSlot: ClassroomSlot,
     classroomDayLabel: String,
     onNavigateTab: (StartupPage) -> Unit,
@@ -2884,6 +2933,63 @@ private fun RenderMediumModuleCard(
                 }
             }
         }
+
+        DashboardModuleId.FINANCE -> {
+            val snap = financeSlice.data
+            val summary = remember(snap) { snap?.let { computeFinanceSummary(it) } }
+            val latest = snap?.payouts?.firstOrNull()
+            MediumGlassCardFrame(
+                title = "财务奖助",
+                icon = module.icon,
+                heightDp = slotHeightDp,
+                isEditing = isEditing,
+                onClick = { FinanceActivity.launch(context) }
+            ) {
+                if (snap == null || summary == null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "点击同步",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "奖助学金 · 伙食补贴 · 学费",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    MediumBottomActionPill(text = "发放流水与学费 ›")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = "¥ ${formatFinanceFen(summary.totalNetFen)}",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = latest?.let {
+                                "近笔：${it.itemName} +¥${formatFinanceFen(it.netAmountFen)}"
+                            } ?: "伙食补贴 ${summary.mealSubsidyCount}笔 · 暂无发放",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    MediumBottomActionPill(
+                        text = if (summary.unpaidFeeFen > 0L) {
+                            "待缴 ¥${formatFinanceFen(summary.unpaidFeeFen)} · 共${summary.totalCount}笔 ›"
+                        } else {
+                            "餐补 ¥${formatFinanceFen(summary.mealSubsidyFen)} · 共${summary.totalCount}笔 ›"
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2982,6 +3088,7 @@ private fun RenderLargeModuleCard(
     electricitySlice: DomainSlice<ElectricitySnapshot>,
     electricityConsentAccepted: Boolean,
     campusNetSlice: DomainSlice<CampusNetSnapshot>,
+    financeSlice: DomainSlice<FinanceSnapshot>,
     classroomSlot: ClassroomSlot,
     classroomDayLabel: String,
     onNavigateTab: (StartupPage) -> Unit,
@@ -4126,6 +4233,99 @@ private fun RenderLargeModuleCard(
                         enabled = !isEditing
                     ) {
                         CampusNetActivity.launch(context)
+                    }
+                }
+            }
+        }
+
+        DashboardModuleId.FINANCE -> {
+            val snap = financeSlice.data
+            val summary = remember(snap) { snap?.let { computeFinanceSummary(it) } }
+            val latest = snap?.payouts?.firstOrNull()
+            val finBadge = when {
+                financeSlice.provenance.refreshState == RefreshState.FAILED_FALLBACK -> "同步失败"
+                snap == null -> "未同步"
+                summary != null && summary.unpaidFeeFen > 0L -> "有待缴学费"
+                else -> "共 ${summary?.totalCount ?: 0} 笔"
+            }
+            val finBadgeColor = when {
+                financeSlice.provenance.refreshState == RefreshState.FAILED_FALLBACK -> Color(0xFFFF453A)
+                summary != null && summary.unpaidFeeFen > 0L -> Color(0xFFFF9500)
+                snap != null -> Color(0xFF34C759)
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            DashboardGlassCard(
+                title = "财务 · 奖助与补贴",
+                badge = finBadge,
+                badgeColor = finBadgeColor,
+                heightDp = slotHeightDp,
+                onClick = if (isEditing) null else ({ FinanceActivity.launch(context) })
+            ) {
+                if (snap == null || summary == null) {
+                    Text(
+                        text = "复用统一身份认证（校外自动走 WebVPN），免密查询奖助学金、每月伙食补贴（如 68 元/月）、勤工助学发放流水与学费缴纳状态。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    QuickActionTile(
+                        label = "查看财务与奖助流水",
+                        icon = Icons.Outlined.AccountBalanceWallet,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isEditing
+                    ) {
+                        FinanceActivity.launch(context)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "实发 ¥ ${formatFinanceFen(summary.totalNetFen)}",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "餐补 ¥${formatFinanceFen(summary.mealSubsidyFen)} · 奖助 ¥${formatFinanceFen(summary.scholarshipAndGrantFen)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = if (summary.unpaidFeeFen > 0L) "待缴 ¥${formatFinanceFen(summary.unpaidFeeFen)}" else "无欠费",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (summary.unpaidFeeFen > 0L) Color(0xFFFF9500) else Color(0xFF34C759)
+                            )
+                            Text(
+                                text = "伙食补贴 ${summary.mealSubsidyCount} 笔",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (latest != null) {
+                        Text(
+                            text = "最近一笔：${latest.itemName} +¥${formatFinanceFen(latest.netAmountFen)}（${latest.recordDate.ifBlank { "${latest.year}-${latest.month}" }}）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    QuickActionTile(
+                        label = "查看发放流水与学费详情",
+                        icon = Icons.Outlined.AccountBalanceWallet,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isEditing
+                    ) {
+                        FinanceActivity.launch(context)
                     }
                 }
             }
