@@ -46,6 +46,11 @@ class FinanceSyncService private constructor(
 
     fun canAutoSync(): Boolean = hasSavedSsoSession() || SsoSilentRelogin.hasSavedCredentials(appContext)
 
+    fun needsParserUpgrade(): Boolean {
+        val current = _financeState.value
+        return current.data != null && current.provenance.parserVersion < FinanceParser.PARSER_VERSION
+    }
+
     private fun resolveFallbackUserId(): String = runCatching {
         val um = UserManager.getInstance().apply { init(appContext) }
         um.studentId?.trim().takeIf { !it.isNullOrBlank() } ?: um.username.trim()

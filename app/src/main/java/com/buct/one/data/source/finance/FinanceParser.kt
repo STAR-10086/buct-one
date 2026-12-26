@@ -23,7 +23,7 @@ import java.util.Locale
  * - 金额统一采用 [BigDecimal] 精确转换为分（Long）。
  */
 internal object FinanceParser {
-    const val PARSER_VERSION = 2
+    const val PARSER_VERSION = 3
 
     data class SidPortalPageParams(
         val execution: String,
@@ -233,11 +233,14 @@ internal object FinanceParser {
             } else {
                 grossFen - taxFen
             }
-            // 严禁读取 sfzh；卡号优先从 yhzh 脱敏，若空则从 yhzh_ 提取末 4 位脱敏
-            val maskedCard = maskBankAccount(
-                cleanField(item.optString("yhzh", ""))
-                    .ifEmpty { cleanField(item.optString("yhzh_", "")) }
-            )
+            // 严禁读取 sfzh；卡号优先取能解析出真实末 4 位数字的 yhzh / yhzh_，并脱敏为 ****XXXX
+            val rawCardPrimary = cleanField(item.optString("yhzh", ""))
+            val rawCardSecondary = cleanField(item.optString("yhzh_", ""))
+            val maskedPrimary = maskBankAccount(rawCardPrimary)
+            val maskedSecondary = maskBankAccount(rawCardSecondary)
+            val maskedCard = maskedPrimary.takeIf { it.length >= 4 && it.takeLast(4).all { ch -> ch.isDigit() } }
+                ?: maskedSecondary.takeIf { it.length >= 4 && it.takeLast(4).all { ch -> ch.isDigit() } }
+                ?: maskedPrimary.ifBlank { maskedSecondary }
             if (itemName.isBlank() && grossFen == 0L && netFen == 0L && serialNo.isBlank()) {
                 continue
             }

@@ -70,6 +70,11 @@ class FinanceParserTest {
         assertEquals("****5678", profile.maskedBankAccount)
         assertFalse(profile.toString().contains("110101200001011234"))
         assertFalse(profile.toString().contains("6222020200012345678"))
+        assertEquals("****5678", maskBankAccount("***************5678"))
+        assertEquals("****5678", maskBankAccount("****5678"))
+        assertEquals("****5678", maskBankAccount("6222***********5678"))
+        assertEquals("622202**********", maskBankAccount("622202**********"))
+        assertEquals("", maskBankAccount("****************"))
         assertEquals("****", maskBankAccount("1234"))
         assertEquals("", maskBankAccount(""))
     }

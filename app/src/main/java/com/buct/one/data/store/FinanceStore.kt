@@ -206,6 +206,8 @@ class FinanceStore(private val rootDir: File) {
                 className = profObj.optString("className", ""),
                 studentStatus = profObj.optString("studentStatus", ""),
                 maskedBankAccount = profObj.optString("maskedBankAccount", "")
+                    .takeIf { it.any { ch -> ch.isDigit() } }
+                    .orEmpty()
             )
         } else {
             FinanceProfile()
@@ -226,7 +228,9 @@ class FinanceStore(private val rootDir: File) {
                     taxFen = item.optLong("taxFen", 0L),
                     netAmountFen = item.optLong("netAmountFen", 0L),
                     recordDate = item.optString("recordDate", ""),
-                    maskedBankAccount = item.optString("maskedBankAccount", ""),
+                    maskedBankAccount = item.optString("maskedBankAccount", "")
+                        .takeIf { it.any { ch -> ch.isDigit() } }
+                        .orEmpty(),
                     summaryText = item.optString("summaryText", ""),
                     departmentName = item.optString("departmentName", ""),
                     projectName = item.optString("projectName", ""),

@@ -90,10 +90,22 @@ fun cleanFinanceFeeItemName(raw: String): String {
 }
 
 fun maskBankAccount(raw: String): String {
-    val digits = raw.filter { it.isDigit() }
+    val trimmed = raw.trim().replace(" ", "")
+    if (trimmed.isEmpty()) return ""
+    // 兼容完整卡号、服务端前置打码（如 ************5678 / ****5678）及前四中星后四（6222****5678）
+    if (trimmed.length > 4) {
+        val trailingDigits = trimmed.takeLastWhile { it.isDigit() }
+        if (trailingDigits.length >= 4) {
+            return "****${trailingDigits.takeLast(4)}"
+        }
+    }
+    // 服务端已打码但末尾为星号（如 622202**********）：保留已有脱敏形态，全星号则隐藏
+    if (trimmed.contains('*')) {
+        return if (trimmed.any { it.isDigit() }) trimmed else ""
+    }
+    val digits = trimmed.filter { it.isDigit() }
     if (digits.isEmpty()) return ""
-    if (digits.length <= 4) return "****"
-    return "****${digits.takeLast(4)}"
+    return if (digits.length > 4) "****${digits.takeLast(4)}" else "****"
 }
 
 fun formatFinanceFen(fen: Long): String {

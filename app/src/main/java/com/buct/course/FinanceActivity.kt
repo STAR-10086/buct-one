@@ -176,7 +176,8 @@ private fun FinanceScreen(
     LaunchedEffect(Unit) {
         if ((slice.provenance.refreshState == RefreshState.NEVER ||
                 slice.provenance.refreshState == RefreshState.FAILED_FALLBACK ||
-                !slice.lastError.isNullOrBlank()) && service.canAutoSync()
+                !slice.lastError.isNullOrBlank() ||
+                service.needsParserUpgrade()) && service.canAutoSync()
         ) {
             service.refresh(userInitiated = false)
         }
