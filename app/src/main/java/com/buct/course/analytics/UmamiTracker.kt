@@ -54,6 +54,7 @@ object UmamiTracker {
     private const val KEY_ENABLED = "enabled"
     private const val KEY_INSTALL_ID = "install_id"
     private const val KEY_LAST_LAUNCH_DAY = "last_launch_day"
+    private const val KEY_LAST_VERSION_DAY = "last_version_day"
     private const val NO_BACKUP_ID_FILE = "umami_install_id"
 
     private const val ENDPOINT = "https://stats.buct.one/api/send"
@@ -134,28 +135,47 @@ object UmamiTracker {
         val appCtx = context.applicationContext
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val today = beijingDay()
-        if (prefs.getString(KEY_LAST_LAUNCH_DAY, null) == today) return
-        if (inFlightLaunchDay == today) return
-        inFlightLaunchDay = today
+        val needLaunch = prefs.getString(KEY_LAST_LAUNCH_DAY, null) != today
+        val versionDayKey = "${today}:${BuildConfig.VERSION_CODE}"
+        val needVersion = prefs.getString(KEY_LAST_VERSION_DAY, null) != versionDayKey
+        if (!needLaunch && !needVersion) return
+        if (inFlightLaunchDay == versionDayKey) return
+        inFlightLaunchDay = versionDayKey
 
         val installId = getOrCreateInstallId(appCtx, prefs)
         val screen = screenSize(appCtx)
         val schoolId = currentSchoolId()
         scope.launch {
             try {
-                val ok = sendEvent(
-                    installId = installId,
-                    screen = screen,
-                    urlPath = "/app/launch",
-                    title = "应用日活",
-                    schoolId = schoolId,
-                    includeDeviceMeta = true
-                )
-                if (ok) {
-                    prefs.edit().putString(KEY_LAST_LAUNCH_DAY, today).apply()
+                if (needLaunch) {
+                    val ok = sendEvent(
+                        installId = installId,
+                        screen = screen,
+                        urlPath = "/app/launch",
+                        title = "应用日活",
+                        schoolId = schoolId,
+                        includeDeviceMeta = true
+                    )
+                    if (ok) {
+                        prefs.edit().putString(KEY_LAST_LAUNCH_DAY, today).apply()
+                    }
+                }
+                if (needVersion) {
+                    val versionOk = sendEvent(
+                        installId = installId,
+                        screen = screen,
+                        urlPath = "/version/${BuildConfig.VERSION_NAME}",
+                        title = "版本 ${BuildConfig.VERSION_NAME}",
+                        schoolId = schoolId,
+                        includeDeviceMeta = true,
+                        eventName = "app_version"
+                    )
+                    if (versionOk) {
+                        prefs.edit().putString(KEY_LAST_VERSION_DAY, versionDayKey).apply()
+                    }
                 }
             } finally {
-                if (inFlightLaunchDay == today) {
+                if (inFlightLaunchDay == versionDayKey) {
                     inFlightLaunchDay = null
                 }
             }
@@ -204,7 +224,8 @@ object UmamiTracker {
         urlPath: String,
         title: String,
         schoolId: String,
-        includeDeviceMeta: Boolean
+        includeDeviceMeta: Boolean,
+        eventName: String? = null
     ): Boolean = runCatching {
         val data = JSONObject()
             .put("app_version", BuildConfig.VERSION_NAME)
@@ -224,6 +245,9 @@ object UmamiTracker {
             .put("url", urlPath)
             .put("id", installId)
             .put("data", data)
+        if (!eventName.isNullOrBlank()) {
+            payload.put("name", eventName)
+        }
 
         val body = JSONObject()
             .put("type", "event")
