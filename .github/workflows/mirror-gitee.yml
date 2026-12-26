@@ -1,0 +1,67 @@
+name: mirror-gitee
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitee-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Mirror main and tags to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+
+          if [ -z "${GITEE_TOKEN:-}" ] || [ -z "${GITEE_REPO:-}" ]; then
+            echo "::notice::未配置 GITEE_TOKEN 或 GITEE_REPO，跳过 Gitee 镜像同步"
+            exit 0
+          fi
+
+          GITEE_REPO="${GITEE_REPO#/}"
+          GITEE_REPO="${GITEE_REPO%.git}"
+          GITEE_URL="https://gitee.com/${GITEE_REPO}.git"
+
+          # 补齐 origin 的分支与标签引用（tag 触发时本地没有 main 分支）
+          git fetch --no-tags origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*" || true
+
+          # 仅对 Gitee 推送命令附带 Authorization 头，避免把 Gitee token 发给其他主机
+          AUTH_B64="$(printf 'oauth2:%s' "${GITEE_TOKEN}" | base64 -w0)"
+          git_gitee() {
+            git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
+                -c "credential.helper=" "$@"
+          }
+
+          if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+            git_gitee push --force "${GITEE_URL}" "refs/remotes/origin/main:refs/heads/main"
+          elif git rev-parse --verify --quiet refs/heads/main >/dev/null; then
+            git_gitee push --force "${GITEE_URL}" "refs/heads/main:refs/heads/main"
+          else
+            echo "::warning::未找到 main 分支引用，跳过 main 推送"
+          fi
+
+          # 标签逐个安全推送（只推 tag 引用，不删除 Gitee 上已有分支）
+          if [ -n "$(git tag -l)" ]; then
+            git_gitee push --force "${GITEE_URL}" "refs/tags/*:refs/tags/*"
+          else
+            echo "::notice::本地没有标签，跳过标签推送"
+          fi

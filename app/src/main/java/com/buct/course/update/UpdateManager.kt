@@ -20,6 +20,7 @@ import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * 应用更新管理器
@@ -35,6 +36,12 @@ class UpdateManager(private val context: Context) {
         )
 
         private val DEFAULT_DOWNLOAD_SOURCES: List<DownloadSource> = emptyList()
+
+        /** 内置 GitHub Release 加速镜像（仅 HTTPS）：名称 to URL 前缀 */
+        val GITHUB_MIRRORS: List<Pair<String, String>> = listOf(
+            "GitHub 加速镜像（gh-proxy.com）" to "https://gh-proxy.com/",
+            "GitHub 加速镜像（ghproxy.net）" to "https://ghproxy.net/"
+        )
         
         // 下载文件名
         private const val APK_FILE_NAME = "buct_one_update.apk"
@@ -72,6 +79,10 @@ class UpdateManager(private val context: Context) {
             .build()
     }
     
+    /** 供测速等复用同一 TLS 配置的客户端 */
+    internal val httpClient: OkHttpClient
+        get() = client
+
     private var downloadId: Long = -1
     private var downloadReceiver: BroadcastReceiver? = null
     
@@ -79,6 +90,15 @@ class UpdateManager(private val context: Context) {
      * version.json 的 downloadSources 条目：多下载源选择（点「立即更新」时选）
      */
     data class DownloadSource(val name: String, val url: String)
+
+    /** 单个下载源测速结果（latencyMs = 响应头 + 读取前 64KB 的耗时） */
+    data class SourceSpeedResult(
+        val url: String,
+        val latencyMs: Long = -1L,
+        val ok: Boolean = false,
+        val statusCode: Int = 0,
+        val error: String? = null
+    )
 
     /**
      * 更新信息数据类
@@ -177,19 +197,29 @@ class UpdateManager(private val context: Context) {
                                 val resolvedSources: List<DownloadSource>
 
                                 if (abiObj != null) {
-                                    resolvedDownloadUrl = abiObj.optString("downloadUrl", "").trim()
-                                        .ifBlank { abiObj.optString("dlUrl", "").trim() }
                                     resolvedSha256 = abiObj.optString("sha256", "").trim()
                                         .ifBlank { obj.optString("sha256", "").trim() }
                                     val ghUrl = abiObj.optString("githubUrl", "").trim()
+                                    val giteeUrl = abiObj.optString("giteeUrl", "").trim()
+                                    val r2Url = abiObj.optString("downloadUrl", "").trim()
+                                        .ifBlank { abiObj.optString("dlUrl", "").trim() }
+                                    // 顺序：GitHub 主源 → Gitee → 内置 GitHub 加速镜像 → R2；仅 HTTPS，按 URL 去重
                                     resolvedSources = buildList {
-                                        if (resolvedDownloadUrl.startsWith("https://")) {
-                                            add(DownloadSource("官方加速源（Cloudflare R2）", resolvedDownloadUrl))
+                                        fun addIfHttps(name: String, srcUrl: String) {
+                                            if (srcUrl.startsWith("https://") && none { it.url == srcUrl }) {
+                                                add(DownloadSource(name, srcUrl))
+                                            }
                                         }
-                                        if (ghUrl.startsWith("https://") && ghUrl != resolvedDownloadUrl) {
-                                            add(DownloadSource("GitHub Release 备用源", ghUrl))
+                                        addIfHttps("GitHub Release（主源）", ghUrl)
+                                        addIfHttps("Gitee 镜像（国内备用）", giteeUrl)
+                                        if (ghUrl.startsWith("https://")) {
+                                            for ((mirrorName, prefix) in GITHUB_MIRRORS) {
+                                                addIfHttps(mirrorName, prefix + ghUrl)
+                                            }
                                         }
+                                        addIfHttps("Cloudflare R2（备用源）", r2Url)
                                     }
+                                    resolvedDownloadUrl = resolvedSources.firstOrNull()?.url.orEmpty()
                                 } else {
                                     // 只用 HTTPS 下载地址；downloadUrlIp 是明文 HTTP，已弃用
                                     resolvedDownloadUrl = obj.optString("downloadUrl", "").trim()
@@ -261,6 +291,61 @@ class UpdateManager(private val context: Context) {
             }
         }
         return apksObj.optJSONObject("universal")
+    }
+
+    /**
+     * 下载源测速：阻塞调用（必须在 IO 线程执行）。
+     * 发送 Range: bytes=0-65535 的 GET，测到响应头并读取前 64KB 即停，不下载整包。
+     * 复用应用 OkHttpClient（BuctTlsTrustManager），仅接受 HTTPS。
+     */
+    fun testSourceSpeed(url: String): SourceSpeedResult {
+        if (!url.startsWith("https://")) {
+            return SourceSpeedResult(url = url, error = "仅支持 HTTPS")
+        }
+        val probeClient = httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-65535")
+            .header("Cache-Control", "no-cache")
+            .get()
+            .build()
+        val startNs = System.nanoTime()
+        return try {
+            probeClient.newCall(request).execute().use { response ->
+                var remaining = 65536L
+                response.body?.byteStream()?.use { input ->
+                    val buffer = ByteArray(8192)
+                    while (remaining > 0) {
+                        val want = minOf(buffer.size.toLong(), remaining).toInt()
+                        val read = input.read(buffer, 0, want)
+                        if (read <= 0) break
+                        remaining -= read
+                    }
+                }
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val ok = response.code in 200..299
+                SourceSpeedResult(
+                    url = url,
+                    latencyMs = elapsedMs,
+                    ok = ok,
+                    statusCode = response.code,
+                    error = if (ok) null else "HTTP ${response.code}"
+                )
+            }
+        } catch (e: Exception) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            SourceSpeedResult(
+                url = url,
+                latencyMs = elapsedMs,
+                ok = false,
+                error = e.message ?: e.javaClass.simpleName
+            )
+        }
     }
 
     /**

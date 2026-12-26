@@ -27,6 +27,10 @@ import com.buct.course.ui.system.SystemPrimaryButton
 import com.buct.course.ui.system.SystemSecondaryButton
 import com.buct.course.ui.theme.MotionDuration
 import com.buct.course.ui.theme.NeuPrimary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
 
 /**
  * 更新对话框（玻璃 SystemDialog 版）
@@ -55,6 +59,11 @@ fun UpdateDialog(
                 .takeIf { it >= 0 } ?: 0
         )
     }
+    // 多源测速状态：结果按 URL 缓存；用户手动点选后测速完成不再自动改选
+    val sourceSpeedScope = rememberCoroutineScope()
+    val sourceSpeedResults = remember(updateInfo) { mutableStateMapOf<String, UpdateManager.SourceSpeedResult>() }
+    var isTestingSpeed by remember(updateInfo) { mutableStateOf(false) }
+    var sourceSelectionTouched by remember(updateInfo) { mutableStateOf(false) }
 
     // 图标动画：呼吸效果
     val infiniteTransition = rememberInfiniteTransition(label = "iconScale")
@@ -213,6 +222,10 @@ fun UpdateDialog(
 
     // 多下载源选择框：version.json 提供 sources 且不止一个时，「立即更新」先选通道
     if (showSourcePicker && updateInfo.sources.size > 1) {
+        val fastestSourceUrl = sourceSpeedResults.values
+            .filter { it.ok }
+            .minByOrNull { it.latencyMs }
+            ?.url
         SystemDialog(
             onDismissRequest = { showSourcePicker = false },
             title = {
@@ -245,30 +258,110 @@ fun UpdateDialog(
             }
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        enabled = !isTestingSpeed,
+                        onClick = {
+                            if (!isTestingSpeed) {
+                                isTestingSpeed = true
+                                sourceSpeedScope.launch {
+                                    try {
+                                        val results = updateInfo.sources.map { source ->
+                                            async(Dispatchers.IO) {
+                                                UpdateManager.getInstance(appContext)
+                                                    .testSourceSpeed(source.url)
+                                            }
+                                        }.awaitAll()
+                                        results.forEach { sourceSpeedResults[it.url] = it }
+                                        if (!sourceSelectionTouched) {
+                                            val fastestIndex = updateInfo.sources.indices
+                                                .filter { sourceSpeedResults[updateInfo.sources[it].url]?.ok == true }
+                                                .minByOrNull {
+                                                    sourceSpeedResults[updateInfo.sources[it].url]?.latencyMs
+                                                        ?: Long.MAX_VALUE
+                                                }
+                                            if (fastestIndex != null) selectedSourceIndex = fastestIndex
+                                        }
+                                    } finally {
+                                        isTestingSpeed = false
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = when {
+                                isTestingSpeed -> "测速中..."
+                                sourceSpeedResults.isNotEmpty() -> "重新测速"
+                                else -> "测速"
+                            },
+                            fontSize = 13.sp
+                        )
+                    }
+                }
                 updateInfo.sources.forEachIndexed { index, source ->
+                    val speedResult = sourceSpeedResults[source.url]
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable { selectedSourceIndex = index }
+                            .clickable {
+                                sourceSelectionTouched = true
+                                selectedSourceIndex = index
+                            }
                             .padding(vertical = 6.dp, horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
                             selected = index == selectedSourceIndex,
-                            onClick = { selectedSourceIndex = index }
+                            onClick = {
+                                sourceSelectionTouched = true
+                                selectedSourceIndex = index
+                            }
                         )
                         Text(
                             text = source.name,
                             fontSize = 15.sp,
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(start = 4.dp)
+                            modifier = Modifier
+                                .padding(start = 4.dp)
+                                .weight(1f)
                         )
+                        if (source.url == fastestSourceUrl) {
+                            Text(
+                                text = "最快",
+                                fontSize = 11.sp,
+                                color = Color(0xFF34C759),
+                                modifier = Modifier
+                                    .padding(start = 4.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0xFF34C759).copy(alpha = 0.15f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                        if (speedResult != null) {
+                            val (speedText, speedColor) = when {
+                                !speedResult.ok -> "不可用" to MaterialTheme.colorScheme.error
+                                speedResult.latencyMs < 400 -> "${speedResult.latencyMs} ms" to Color(0xFF34C759)
+                                speedResult.latencyMs < 1200 -> "${speedResult.latencyMs} ms" to Color(0xFFFF9F0A)
+                                else -> "${speedResult.latencyMs} ms" to MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Text(
+                                text = speedText,
+                                fontSize = 12.sp,
+                                color = speedColor,
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "各下载源为同一个安装包（已校验 SHA-256 一致），高速源通常更快",
+                    text = "各下载源为同一个安装包（已校验 SHA-256 与签名证书一致），高速源通常更快",
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
