@@ -757,12 +757,12 @@ fun SystemPrimaryButton(
     enabled: Boolean = true,
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
-    // iOS filled button：不透明实色胶囊。按压回缩与灰罩由全局 GlassPressIndication 统一提供。
+    // 液态玻璃着色胶囊：启用玻璃效果且存在 backdrop 时自动走真折射，否则回退为半透明着色胶囊。
     LiquidButton(
         onClick = onClick,
         modifier = modifier.height(52.dp),
         enabled = enabled,
-        style = LiquidButtonStyle.SolidTinted,
+        style = LiquidButtonStyle.Tinted,
         tint = MaterialTheme.colorScheme.primary,
         contentColor = MaterialTheme.colorScheme.onPrimary,
         shape = Capsule()
@@ -785,12 +785,12 @@ fun SystemSecondaryButton(
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
     val appearance = LocalWallpaperAppearanceColors.current
-    // iOS gray-fill：不透明浅灰胶囊，文字用 onSurface 实色，保证任何底色上都清晰。
+    // 液态玻璃中性胶囊：启用玻璃效果且存在 backdrop 时自动走真折射，文字用 onSurface 保证清晰。
     LiquidButton(
         onClick = onClick,
         modifier = modifier.height(52.dp),
         enabled = enabled,
-        style = LiquidButtonStyle.SolidSurface,
+        style = LiquidButtonStyle.Surface,
         contentColor = appearance.onSurface,
         shape = Capsule()
     ) {
@@ -815,7 +815,7 @@ fun SystemDestructiveButton(
         onClick = onClick,
         modifier = modifier.height(52.dp),
         enabled = enabled,
-        style = LiquidButtonStyle.SolidTinted,
+        style = LiquidButtonStyle.Tinted,
         tint = MaterialTheme.colorScheme.error,
         contentColor = MaterialTheme.colorScheme.onError,
         shape = Capsule()
@@ -945,7 +945,7 @@ fun SystemActionButton(
         backdrop = backdrop,
         modifier = modifier,
         enabled = enabled,
-        style = if (primary) LiquidButtonStyle.SolidTinted else LiquidButtonStyle.SolidSurface,
+        style = if (primary) LiquidButtonStyle.Tinted else LiquidButtonStyle.Surface,
         tint = MaterialTheme.colorScheme.primary,
         contentColor = contentColor,
         shape = Capsule(),

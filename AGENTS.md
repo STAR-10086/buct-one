@@ -39,6 +39,12 @@ CI 里 `Package dependency rules` 这一步会 grep 检查，违反即失败。
 - 全局启用 Android 14+ 预测性返回手势（`android:enableOnBackInvokedCallback="true"`），并受「我的 → 外观 → 预测性返回手势」（`AppearanceSettingsManager.predictiveBackEnabled`）控制。
 - **工作台一级功能模块必须使用独立 `ComponentActivity` + `GlassWindowHost` 承载**（如校园卡、实践教学、第二课堂、体测、校园邮箱、i北化、教务消息、北化在线 `TheolCourseActivity` / `TheolCourseDetailActivity`、表格导入 `TaskImportActivity`、宿舍电费 `ElectricityActivity`、校园网网费 `CampusNetActivity`、空闲教室 `EmptyClassroomActivity`、选课抢课 `CourseSelectionActivity`），以确保获得系统级跨 Activity 预测性返回动画；`GlassSubpage` 仅用于同一页面内部的二级详情/设置子页。
 
+## 按钮与液态玻璃 UI 规范
+
+- **统一使用液态玻璃按钮体系**：主/次/危险/紧凑操作按钮必须分别使用 `SystemPrimaryButton`、`SystemSecondaryButton`、`SystemDestructiveButton`、`SystemActionButton` 或 `LiquidButton`（`style = LiquidButtonStyle.Tinted` / `LiquidButtonStyle.Surface`），图标按钮使用 `SystemIconButton(..., chip = true)` / `GlassCircleButton`。
+- **禁止**在业务页面或弹窗中直接写原生实心/描边 Material3 按钮（`Button`、`OutlinedButton`、`FilledTonalButton`、`ElevatedButton`）或硬编码纯白底/纯蓝底按钮容器；也**禁止**把公共 `System*Button` 改回 `LiquidButtonStyle.SolidTinted` / `SolidSurface`（关闭玻璃效果时由 `LiquidButton` 内部依据 `isBackdropSupported()` 自动回退）。
+- 新增弹窗或页面若包含按钮，确认/取消操作优先使用 `SystemPrimaryButton` / `SystemSecondaryButton` / `SystemDestructiveButton`，避免裸 `TextButton` 承担主要操作。
+
 ## 安全
 
 - 学号/密码绝不落盘，内存 `char[]` 用完清零

@@ -48,15 +48,12 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.MenuBook
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,6 +70,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.buct.course.login.BuctTlsTrustManager
 import com.buct.course.manager.AppThemeCoordinator
 import com.buct.course.ui.system.SystemIconButton
+import com.buct.course.ui.system.SystemPrimaryButton
+import com.buct.course.ui.system.SystemSecondaryButton
 import com.buct.course.ui.system.SystemTopBar
 import com.buct.course.ui.theme.CourseSelectorTheme
 import com.buct.one.data.model.TheolDownloadedFile
@@ -788,7 +787,8 @@ class TheolSubmitWebViewActivity : ComponentActivity() {
                                         )
                                         Spacer(Modifier.height(18.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            Button(
+                                            SystemPrimaryButton(
+                                                text = "重试",
                                                 onClick = {
                                                     pageError = null
                                                     val view = webView
@@ -803,11 +803,10 @@ class TheolSubmitWebViewActivity : ComponentActivity() {
                                                         view.reload()
                                                     }
                                                 }
-                                            ) {
-                                                Text("重试")
-                                            }
+                                            )
                                             if (courseLid.isNotBlank()) {
-                                                OutlinedButton(
+                                                SystemSecondaryButton(
+                                                    text = "进入课程主页",
                                                     onClick = {
                                                         pageError = null
                                                         pendingTargetUrl = null
@@ -817,9 +816,7 @@ class TheolSubmitWebViewActivity : ComponentActivity() {
                                                             mapOf("Referer" to MEOL_HOME)
                                                         )
                                                     }
-                                                ) {
-                                                    Text("进入课程主页")
-                                                }
+                                                )
                                             }
                                         }
                                     }
@@ -887,31 +884,30 @@ class TheolSubmitWebViewActivity : ComponentActivity() {
                                         )
                                         Spacer(Modifier.height(18.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                            Button(
+                                            SystemPrimaryButton(
+                                                text = "打开文件",
                                                 onClick = {
                                                     if (!TheolAttachmentOpener.open(this@TheolSubmitWebViewActivity, file)) {
                                                         downloadedFile = null
                                                         pageError = "未找到可打开「${file.fileName}」的应用"
                                                     }
                                                 }
-                                            ) {
-                                                Text("打开文件")
-                                            }
-                                            OutlinedButton(
+                                            )
+                                            SystemSecondaryButton(
+                                                text = "分享 / 另存",
                                                 onClick = {
                                                     if (!TheolAttachmentOpener.share(this@TheolSubmitWebViewActivity, file)) {
                                                         downloadedFile = null
                                                         pageError = "无法调用系统分享或保存界面"
                                                     }
                                                 }
-                                            ) {
-                                                Text("分享 / 另存")
-                                            }
+                                            )
                                         }
                                         Spacer(Modifier.height(8.dp))
-                                        TextButton(onClick = { downloadedFile = null }) {
-                                            Text("继续浏览")
-                                        }
+                                        SystemSecondaryButton(
+                                            text = "继续浏览",
+                                            onClick = { downloadedFile = null }
+                                        )
                                     }
                                 }
                             }

@@ -43,7 +43,6 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -71,6 +70,7 @@ import com.buct.course.ui.system.GlassTextField
 import com.buct.course.ui.system.GlassToaster
 import com.buct.course.ui.system.GlassWindowHost
 import com.buct.course.ui.system.LiquidSwitch
+import com.buct.course.ui.system.SystemActionButton
 import com.buct.course.ui.system.SystemDestructiveButton
 import com.buct.course.ui.system.SystemDialog
 import com.buct.course.ui.system.SystemEmptyState
@@ -547,13 +547,11 @@ private fun ElectricityMainPane(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    TextButton(onClick = onOpenConfig) {
-                        Text(
-                            text = "低电量提醒阈值：${formatThresholdLabel(lowBalanceThreshold)}（点击调整或撤回授权）",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    SystemActionButton(
+                        text = "低电量提醒阈值：${formatThresholdLabel(lowBalanceThreshold)}（调整 / 撤回授权）",
+                        onClick = onOpenConfig,
+                        primary = false
+                    )
                 }
             }
         }
@@ -1129,19 +1127,21 @@ private fun ElectricityConfigSubpage(
             onDismissRequest = { showRevokeDialog = false },
             title = { Text("撤回共享学号授权") },
             confirmButton = {
-                TextButton(
+                SystemDestructiveButton(
+                    text = "确认撤回",
                     onClick = {
                         showRevokeDialog = false
                         onRevoked()
-                    }
-                ) {
-                    Text("确认撤回", color = MaterialTheme.colorScheme.error)
-                }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
             },
             dismissButton = {
-                TextButton(onClick = { showRevokeDialog = false }) {
-                    Text("取消")
-                }
+                SystemSecondaryButton(
+                    text = "取消",
+                    onClick = { showRevokeDialog = false },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         ) {
             Text(
