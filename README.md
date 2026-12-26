@@ -15,7 +15,7 @@
 [![爱发电](https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E8%B5%9E%E5%8A%A9%E6%94%AF%E6%8C%81-946CE6?style=flat-square)](https://afdian.com/a/STAR10086QAQ)
 ![QQ交流群](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1053622526-12B7F5?style=flat-square)
 
-[官网下载 (buct.one)](https://buct.one) · [GitHub Releases](https://github.com/STAR-10086/buct-one/releases) · [更新日志 (CHANGELOG)](CHANGELOG.md) · [上游声明 (NOTICE)](NOTICE) · [路线规划](docs/规划.md) · [签名接入](docs/签名接入.md) · [爱发电赞助](https://afdian.com/a/STAR10086QAQ)
+[官网下载 (buct.one)](https://buct.one) · [GitHub Releases](https://github.com/STAR-10086/buct-one/releases) · [Gitee 镜像](https://gitee.com/STAR-10086/buct-one) · [更新日志 (CHANGELOG)](CHANGELOG.md) · [上游声明 (NOTICE)](NOTICE) · [路线规划](docs/规划.md) · [签名接入](docs/签名接入.md) · [爱发电赞助](https://afdian.com/a/STAR10086QAQ)
 
 </div>
 
@@ -26,7 +26,7 @@
 - **一次认证，多站联动与自动续期**：全原生 Kotlin 实现 `sidportal.buct.edu.cn` 统一身份认证（SM2/AES + 短信二次验证 + Passkey/WebAuthn，无 WebView 登录），单次登录后免密直连教务（课表/成绩/选课/教务消息）、北化在线、i北化（官方校历/校内资讯/图书馆在借）、第二课堂、实践教学、体测与体育、校园邮箱及财务查询；冷启动与回前台自动静默刷新 Cookie，并由 `SsoSilentRelogin` + `SessionRepair` 协调器在会话失效时单飞无感续期。
 - **校内校外混合 DNS 与直连优先 WebVPN 自动降级（`BuctDns` + `BuctWebVpn`）**：校外可直连的教务、北化在线、体测、实践教学、校园邮箱、宿舍电费网关与统一身份认证全程直连；仅限校内访问的 9 个域名（`scs`、`eapi`、`ecard`、`gmis`、`i.buct`、`mnews`、`tree.buct.edu.cn` 含 `:8800`、`cwmh`、`cwcx`）按域名独立 3s 直连优先（校园网 Wi-Fi 下零延迟直连），校外直连超时/DNS 不可达/403 拦截时自动经 `sidportal` 换取 `w.buct.edu.cn`（Wengine WebVPN）票据并 AES-128-CFB 改写代理（支持原生短信 2FA 与 Keystore 票据持久化）。
 - **本地优先，离线可用**：全部快照按域原子落盘；遵循数据层四条铁律，同步失败绝不清空已有缓存，课表、成绩、作业、邮件与桌面小组件时刻可读。
-- **隐私与安全底线**：零第三方商业统计 SDK（仅接入自托管 Umami 匿名统计，绝不采集学号、姓名或硬件指纹，支持在设置中一键关闭）；本地按开关记住的凭据均经 `Android Keystore`（AES-256-GCM）独立别名加密存储，显式排除出云备份与设备迁移；内存 `char[]` 用后清零，全网强制校方证书链校验（`BuctTlsTrustManager`）。
+- **隐私与安全底线**：零第三方商业统计 SDK（仅接入自托管 Umami 匿名统计，含 `app_version` 版本分布事件与 `/version/*` 版本接口，绝不采集学号、姓名或硬件指纹，支持在设置中一键关闭）；「我的 → 数据与安全」支持**脱敏诊断报告导出与系统分享**（自动屏蔽学号、姓名、密码、Cookie/Token 与业务正文）；本地按开关记住的凭据均经 `Android Keystore`（AES-256-GCM）独立别名加密存储，显式排除出云备份与设备迁移；内存 `char[]` 用后清零，全网强制校方证书链校验（`BuctTlsTrustManager`）。
 
 ---
 
@@ -74,9 +74,9 @@
 
 ## 「我的」、更新与界面系统
 
-- **五栏液态玻璃底栏与全局预测性返回手势**：居中工作台「**课表 · 成绩 · 工作台 · 作业 · 我的**」，采用统一 16f 笔画的 Phosphor 双色线条动画图标，顶栏标题按可用宽度自适应字号缩放，支持暗色模式、自定义壁纸与关闭毛玻璃降级；全局适配 Android 14+ 预测性返回手势（跨 Activity 侧滑预览 + 应用内二级页 / 弹窗跟手缩放圆角动效，支持在「我的 → 外观」实时开关）。
-- **个人名片、权限管理与隐私开关**：顶部卡片支持从系统相册选取自定义头像、填写展示昵称与个性签名，并与「更新 Cookie」（数据与同步分组）、通知 / 精确闹钟权限自检、自托管匿名使用统计开关（数据与安全分组）同页收纳。
-- **App 内自动更新与手动检查**：接入 `https://update.buct.one/update.json` 与 `dl.buct.one`（Cloudflare R2 + GitHub Release 双源分发），按设备 ABI 自动匹配安装包，执行 SHA-256 与正式签名双重校验；支持「我的 → 应用与支持 → 检查更新」手动立即检查。
+- **五栏液态玻璃底栏与全局预测性返回手势**：居中工作台「**课表 · 成绩 · 工作台 · 作业 · 我的**」，采用统一 16f 笔画的 Phosphor 双色线条动画图标，顶栏标题按可用宽度自适应字号缩放，支持暗色模式、自定义壁纸与关闭毛玻璃降级；全仓公共与业务按钮统一升级为液态玻璃材质（`LiquidButton` `Tinted` / `Surface` 真折射，关闭玻璃效果时自动回退）；全局适配 Android 14+ 预测性返回手势（跨 Activity 侧滑预览 + 应用内二级页 / 弹窗跟手缩放圆角动效，支持在「我的 → 外观」实时开关）。
+- **个人名片、权限管理与隐私开关**：顶部卡片支持从系统相册选取自定义头像、填写展示昵称与个性签名，并与「更新 Cookie」（数据与同步分组）、通知 / 精确闹钟权限自检、自托管匿名使用统计开关（数据与安全分组）同页收纳；「我的 → 数据与安全」支持**脱敏诊断报告导出与系统分享**（含网络/会话状态、模块同步摘要与最近脱敏事件时间线，自动屏蔽学号、姓名、密码、Cookie/Token 与业务正文，直接拉起系统分享或复制报告）。
+- **App 内自动更新与手动检查**：接入 `https://update.buct.one/update.json`，下载源按 **GitHub Release 主源 + Gitee 国内镜像 + 内置加速镜像站（`gh-proxy.com` / `ghproxy.net`）+ Cloudflare R2 备用源** 自动编排，支持下载源弹窗内 **并发轻量测速（`Range` 探测）与自动推荐最快源**，按设备 ABI 自动匹配安装包，依然强制 SHA-256 与正式签名证书双校验；支持「我的 → 应用与支持 → 检查更新」手动立即检查。
 
 ---
 
@@ -138,7 +138,7 @@ model/    → 零任何外部 import
 | 包名标识 | `com.buct.one`（源码包名 `com.buct.course` / `com.buct.one.data`） |
 | 网络与安全 | OkHttp + BouncyCastle（SM2）+ `BuctTlsTrustManager` + `Android Keystore` |
 | 持久化 | 分域 JSON 原子落盘 + 加密会话 Vault + `SharedPreferences` |
-| 构建与交付 | 单 module，全云端 GitHub Actions CI（JDK 21，100MB APK 体积硬门禁，R2 + Release 双源发布） |
+| 构建与交付 | 单 module，全云端 GitHub Actions CI（JDK 21，100MB APK 体积硬门禁，R2 + Release 多源发布，`mirror-gitee.yml` 单向镜像仓库与 Gitee Release 同步） |
 
 ---
 
@@ -177,6 +177,9 @@ model/    → 零任何外部 import
 - [x] **第二课堂五育估分记账与原生官方自评**：80%/20% 双封顶离线估分记账本、二课活动一键记入与原生传图自评提交/撤销闭环
 - [x] **北化财务与奖助原生查询（`cwmh` / `cwcx`）**：免密 SSO + WebVPN 自动降级，按真实发放项目动态聚合筛选补贴/奖助流水与学费缴纳状态，全链路隐私脱敏
 - [x] **启动/回前台自动静默刷新 Cookie 与成绩/考场缓存保护**：减少跨模块掉登录，失效时保留本地快照并自动续期重试
+- [x] **脱敏诊断报告导出与系统分享（`DiagnosticLog` + `DiagnosticReportExporter`）**：一键生成含环境、会话、模块同步摘要与最近脱敏事件时间线的报告，拉起系统分享或复制
+- [x] **多源更新与实时测速**：更新源切换为 GitHub Release 主源，新增 Gitee 镜像自动同步（`mirror-gitee.yml`）与内置加速镜像站并发 `Range` 测速推荐，保留 Cloudflare R2 兜底
+- [x] **液态玻璃按钮全面统一**：全仓公共与业务按钮统一为 `LiquidButton`（`Tinted` / `Surface` 真折射）并补充界面规范约束
 - [ ] 东区 ↔ 昌平通勤班车时刻表 & 实用校内入口轻导航
 - [ ] 全数据域 Parser 离线单测回归（已覆盖正方教务、北化在线资源、第二课堂、财务、电费与校园网，其余域持续补齐）
 
@@ -191,7 +194,7 @@ app/src/main/java/
   com/buct/course/    主应用 UI、独立页（一卡通/实践教学/第二课堂/体测/校园邮箱/i北化/教务消息/宿舍电费/校园网网费/财务与奖助）、教务适配、自动更新、匿名统计、桌面小组件
   com/buct/one/data/  纯分层数据内核（model / session / source / store / sync）
 docs/                 路线规划（规划.md）与正式发布签名配置（签名接入.md）
-.github/workflows/    GitHub Actions 静态门禁（check.yml）、APK 构建（build-apk.yml）与标签发版（release-apk.yml）
+.github/workflows/    GitHub Actions 静态门禁（check.yml）、APK 构建（build-apk.yml）、标签发版（release-apk.yml）与 Gitee 单向镜像同步（mirror-gitee.yml）
 NOTICE                上游开源工程溯源与许可声明
 LICENSE               GNU General Public License v3.0
 ```
