@@ -224,6 +224,9 @@ class LoginActivity : androidx.fragment.app.FragmentActivity() {
                     onDemoMode = {
                         handleDemoMode()
                     },
+                    onExportDiagnostics = {
+                        exportDiagnosticsFromLogin()
+                    },
                     onPasswordLogin = { username, password ->
                         handlePasswordLogin(username, password)
                     },
@@ -1479,6 +1482,25 @@ class LoginActivity : androidx.fragment.app.FragmentActivity() {
             AcademicGatewayFactory.invalidate(school, key)
         }
         validationAccounts.clear()
+    }
+
+    private fun exportDiagnosticsFromLogin() {
+        lifecycleScope.launch {
+            val file = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.buct.course.utils.DiagnosticReportExporter.exportToFile(this@LoginActivity)
+                }
+            }.getOrNull()
+            if (file != null) {
+                runCatching {
+                    com.buct.course.utils.DiagnosticReportExporter.shareReportFile(this@LoginActivity, file)
+                }.onFailure {
+                    Toast.makeText(this@LoginActivity, "分享诊断报告失败", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(this@LoginActivity, "导出诊断报告失败", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     override fun onDestroy() {

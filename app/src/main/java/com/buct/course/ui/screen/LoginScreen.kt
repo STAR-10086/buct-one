@@ -120,7 +120,8 @@ fun LoginScreen(
     bindingUsedNames: Set<String> = emptySet(),
     bindingUsedCount: Int = bindingUsedNames.size,
     onConfirmBinding: () -> Unit = {},
-    onCancelBinding: () -> Unit = {}
+    onCancelBinding: () -> Unit = {},
+    onExportDiagnostics: (() -> Unit)? = null
 ) {
     var cookie by remember { mutableStateOf(cookieValue) }
     var loginTab by remember { mutableStateOf(if (onPasswordLogin != null) 0 else 1) }
@@ -815,6 +816,15 @@ fun LoginScreen(
                 ) {
                     cardInner()
                 }
+            }
+
+            if (onExportDiagnostics != null) {
+                Spacer(modifier = Modifier.height(14.dp))
+                com.buct.course.ui.system.SystemActionButton(
+                    text = "登录遇到问题？导出诊断报告",
+                    onClick = onExportDiagnostics,
+                    primary = false
+                )
             }
             
             Spacer(modifier = Modifier.height(40.dp))

@@ -1,6 +1,7 @@
 package com.buct.course.academic
 
 import com.buct.course.model.SchoolConfig
+import com.buct.one.data.session.DiagnosticLog
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -36,12 +37,14 @@ internal class SouthsoftAcademicAdapter(
         try {
             val page = transport.get(transport.appUrl(SouthsoftProtocol.loginPagePath()))
             if (page.code !in 200..299) {
+                DiagnosticLog.w("Southsoft", "login page http=${page.code} url=${DiagnosticLog.redactUrl(page.url)}")
                 return@serial LoginResult(AcademicStatus.NETWORK_RETRYABLE, message = networkHint())
             }
             val document = Jsoup.parse(page.text, page.url)
             val pem = document.selectFirst("#pubkey")?.attr("value")
                 ?: document.selectFirst("input[name=pubkey]")?.attr("value")
             if (pem.isNullOrBlank()) {
+                DiagnosticLog.w("Southsoft", "login page missing pubkey http=${page.code} url=${DiagnosticLog.redactUrl(page.url)} title=${DiagnosticLog.redact(document.title()).take(60)}")
                 return@serial LoginResult(AcademicStatus.PAGE_CHANGED, message = "研究生系统登录页缺少公钥，可能已改版")
             }
             val captchaUrl = captchaUrl()
@@ -80,8 +83,12 @@ internal class SouthsoftAcademicAdapter(
             )
             val json = SouthsoftProtocol.jsonObject(response.text)
             if (json != null) {
-                if (SouthsoftProtocol.isSuccess(json)) return@serial finishLogin(current)
+                val success = SouthsoftProtocol.isSuccess(json)
+                val keys = json.keys().asSequence().toList().sorted().take(12).joinToString(",")
+                DiagnosticLog.i("Southsoft", "submitCaptcha http=${response.code} url=${DiagnosticLog.redactUrl(response.url)} json=true success=$success keys=[$keys]")
+                if (success) return@serial finishLogin(current)
                 val message = SouthsoftProtocol.message(json).ifBlank { "研究生系统登录失败" }
+                DiagnosticLog.w("Southsoft", "submitCaptcha failed msg=${DiagnosticLog.redact(message).take(120)}")
                 if (SouthsoftProtocol.indicatesCaptcha(message)) {
                     attempt = current
                     return@serial LoginResult(
@@ -96,6 +103,11 @@ internal class SouthsoftAcademicAdapter(
                 }
                 return@serial LoginResult(AcademicStatus.VALIDATION_FAILED, message = message)
             }
+            val title = runCatching { Jsoup.parse(response.text).title() }.getOrDefault("")
+            DiagnosticLog.w(
+                "Southsoft",
+                "submitCaptcha non-json http=${response.code} url=${DiagnosticLog.redactUrl(response.url)} len=${response.text.length} title=${DiagnosticLog.redact(title).take(60)}"
+            )
             // 少数部署会直接 302 到首页；跟随到首页后以个人信息接口确认登录结果。
             finishLogin(current)
         } catch (e: CancellationException) {
@@ -135,12 +147,43 @@ internal class SouthsoftAcademicAdapter(
             referer = transport.appUrl("student/default/index"),
             ajax = true
         )
-        if (response.code !in 200..299) return null
-        val rows: JSONArray = SouthsoftProtocol.jsonArray(response.text) ?: return null
-        val row: JSONObject = rows.optJSONObject(0) ?: return null
+        val safeUrl = DiagnosticLog.redactUrl(response.url)
+        if (response.code !in 200..299) {
+            DiagnosticLog.w("Southsoft", "profile http=${response.code} url=$safeUrl len=${response.text.length}")
+            return null
+        }
+        val rows: JSONArray? = SouthsoftProtocol.jsonArray(response.text)
+        if (rows == null) {
+            val obj = SouthsoftProtocol.jsonObject(response.text)
+            val shape = if (obj != null) {
+                val keys = obj.keys().asSequence().toList().sorted().take(12).joinToString(",")
+                "jsonObject(keys=[$keys])"
+            } else {
+                val title = runCatching { Jsoup.parse(response.text).title() }.getOrDefault("")
+                val head = response.text.trimStart().take(1).replace('\n', ' ')
+                "nonArray(len=${response.text.length}, first='$head', title=${DiagnosticLog.redact(title).take(60)})"
+            }
+            DiagnosticLog.w("Southsoft", "profile unexpected shape=$shape http=${response.code} url=$safeUrl")
+            return null
+        }
+        val row: JSONObject? = rows.optJSONObject(0)
+        if (row == null) {
+            DiagnosticLog.w("Southsoft", "profile empty array size=${rows.length()} http=${response.code} url=$safeUrl")
+            return null
+        }
         val name = row.optString("xm").trim()
-        val id = row.optString("xh").trim().ifBlank { session.username }
-        if (id.isBlank()) return null
+        val rawXh = row.optString("xh").trim()
+        val id = rawXh.ifBlank { session.username }
+        if (id.isBlank()) {
+            val keys = row.keys().asSequence().toList().sorted().take(12).joinToString(",")
+            DiagnosticLog.w(
+                "Southsoft",
+                "profile missing id size=${rows.length()} hasXm=${name.isNotBlank()} hasXh=${rawXh.isNotBlank()} hasSessionUser=${session.username.isNotBlank()} keys=[$keys]"
+            )
+            return null
+        }
+        DiagnosticLog.registerSensitive(name, id)
+        DiagnosticLog.i("Southsoft", "profile ok size=${rows.length()} hasXm=${name.isNotBlank()} hasXh=${rawXh.isNotBlank()}")
         session.username = id
         return name to id
     }
@@ -165,12 +208,15 @@ internal class SouthsoftAcademicAdapter(
         "研究生系统仅限校园网/VPN 访问，请连接校园网或学校 VPN 后重试"
     else "无法连接研究生系统，请检查网络后重试"
 
-    private fun loginError(e: Exception): LoginResult = when (e) {
-        is AcademicException -> when (e.status) {
-            AcademicStatus.NETWORK_RETRYABLE -> LoginResult(AcademicStatus.NETWORK_RETRYABLE, message = networkHint())
-            else -> LoginResult(e.status, message = e.message.orEmpty().ifBlank { "研究生系统登录失败，请稍后重试" })
+    private fun loginError(e: Exception): LoginResult {
+        DiagnosticLog.e("Southsoft", "login error", e)
+        return when (e) {
+            is AcademicException -> when (e.status) {
+                AcademicStatus.NETWORK_RETRYABLE -> LoginResult(AcademicStatus.NETWORK_RETRYABLE, message = networkHint())
+                else -> LoginResult(e.status, message = e.message.orEmpty().ifBlank { "研究生系统登录失败，请稍后重试" })
+            }
+            else -> LoginResult(AcademicStatus.VALIDATION_FAILED, message = "研究生系统登录失败，请稍后重试")
         }
-        else -> LoginResult(AcademicStatus.VALIDATION_FAILED, message = "研究生系统登录失败，请稍后重试")
     }
 
     override suspend fun loadCourseContext(): CourseContext = serial {
