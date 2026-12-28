@@ -6,6 +6,24 @@
 
 ---
 
+## [0.3.8] - 2026-12-28
+
+### 新增
+- **脱敏诊断报告导出与系统分享**：支持在设置页及登录页一键导出脱敏诊断报告并通过系统分享面板发送，仅保留域名、HTTP 状态码、跳转路径、异常类名与耗时，绝不包含学号、姓名、密码、Cookie/Token 与业务数据，并补充研究生登录脱敏日志。
+- **切换更新主源为 GitHub 并新增多源镜像测速与 Gitee 同步**：应用内更新检查与下载默认走 GitHub Release，支持多镜像测速优选及 Gitee 镜像同步。
+- **Umami 匿名统计新增版本上报事件**：在保留用户隐私开关控制的前提下，支持匿名版本分布统计。
+
+### 优化与修复
+- **修复北化在线 HTTP 5xx 被误判为会话过期及静默重登风暴**：
+  - `TheolClient.probeReminderHtmlDetailed()` 区分服务端 `HTTP 5xx` 与真正会话过期，`TheolSyncService` 遇到 5xx 时保留旧缓存并直接提示「北化在线服务异常（HTTP 5xx），请稍后再试」，不再误触发静默重登；
+  - `SsoSilentRelogin.isAuthFailureMessage()` 排除 `HTTP 5xx` / 服务异常文案，避免「统一认证页面响应异常（HTTP 500）」被误判为认证失败；
+  - 新增 `USER_FAILURE_COOLDOWN_MS`（5s）短冷却防连续穿透与 `SUCCESS_DEDUP_MS`（3s）成功去重防重复登录，并移除 `TheolSyncService` 中重复的静默重登失败日志。
+- **修复北化在线单页无权限误判会话过期导致同步中断**（`TheolParser parserVersion: 7 → 8`）。
+- **修复财务系统前置打码银行卡末四位被误抹为星号的问题**（`FinanceParser parserVersion: 2 → 3`）。
+- **统一公共与业务按钮为液态玻璃样式**，并补充 `AGENTS.md` 液态玻璃 UI 规范。
+
+---
+
 ## [0.3.7] - 2026-12-26
 
 ### 新增
