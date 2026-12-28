@@ -574,8 +574,33 @@ jobs:
           print(f"Generated R2 manifests for {tag} (channel={channel}, versionCode={version_code}, forceUpdate={force_update})")
           PY
 
-      - name: Publish to Release
+      - name: Upload release bundle for parallel publish jobs
         if: inputs.publish_release == true && inputs.release_tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            release-dist/
+            r2-dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-github:
+    name: publish-github
+    needs: apk
+    if: inputs.publish_release == true && inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: .
+
+      - name: Publish to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag }}
@@ -587,12 +612,173 @@ jobs:
             release-dist/*.sha256
           fail_on_unmatched_files: true
 
-      - name: Publish release to Gitee (optional)
-        if: inputs.publish_release == true && inputs.release_tag != '' && !contains(inputs.release_tag, '-')
-        continue-on-error: true
+  publish-r2:
+    name: publish-r2
+    needs: apk
+    if: inputs.publish_release == true && inputs.release_tag != '' && !contains(inputs.release_tag, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout CHANGELOG.md
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: .
+
+      - name: Upload release to Cloudflare R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          BUCKET="${R2_BUCKET:-buct-one}"
+
+          if [ -z "${R2_ENDPOINT:-}" ] && [ -n "${R2_ACCOUNT_ID:-}" ]; then
+            R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          fi
+
+          if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            if [ "${REPO_FULL_NAME}" = "STAR-10086/buct-one" ]; then
+              echo "::error::正式版发布缺少 R2_ENDPOINT (或 R2_ACCOUNT_ID) / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY secrets"
+              exit 1
+            fi
+            echo "::warning::未配置 Cloudflare R2 secrets，跳过 R2 上传"
+            exit 0
+          fi
+
+          CLEAN_ENDPOINT="${R2_ENDPOINT%/}"
+          CLEAN_ENDPOINT="${CLEAN_ENDPOINT%/${BUCKET}}"
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export AWS_DEFAULT_REGION="auto"
+          export AWS_EC2_METADATA_DISABLED="true"
+          export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
+          export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
+
+          POINTER_CACHE="public, max-age=60, stale-while-revalidate=300"
+
+          upload_obj() {
+            local src="$1"
+            local key="$2"
+            local ctype="$3"
+            local cache="$4"
+            echo "Uploading -> s3://${BUCKET}/${key}"
+            aws s3 cp "$src" "s3://${BUCKET}/${key}" \
+              --endpoint-url "${CLEAN_ENDPOINT}" \
+              --no-progress \
+              --content-type "${ctype}" \
+              --cache-control "${cache}"
+          }
+
+          # 正式版仅上传 latest 固定短链副本与 App 自动更新清单 update.json（节省 R2 Class A 写入次数与存储）
+          for ARCH in arm64-v8a armeabi-v7a universal; do
+            upload_obj "release-dist/buct-one-${TAG}-${ARCH}.apk" "apk/latest/${ARCH}/buct-one-latest.apk" "application/vnd.android.package-archive" "${POINTER_CACHE}"
+          done
+          upload_obj "r2-dist/update.json" "update.json" "application/json; charset=utf-8" "${POINTER_CACHE}"
+          echo "Cloudflare R2 release upload complete for ${TAG}!"
+
+      - name: Sync release snapshot & trigger website rebuild (buct-one-web)
+        if: success()
+        env:
+          TAG: ${{ inputs.release_tag }}
+          WEB_REPO_DEPLOY_KEY: ${{ secrets.WEB_REPO_DEPLOY_KEY }}
+          PAGES_DEPLOY_HOOK: ${{ secrets.PAGES_DEPLOY_HOOK }}
+        run: |
+          if [ -n "${WEB_REPO_DEPLOY_KEY:-}" ]; then
+            mkdir -p "$HOME/.ssh"
+            chmod 700 "$HOME/.ssh"
+            KEY_FILE="$HOME/.ssh/web_deploy_key"
+            python3 - "$KEY_FILE" << 'PY'
+          import base64, os, sys
+          dst = sys.argv[1]
+          raw = os.environ.get("WEB_REPO_DEPLOY_KEY", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+          if "BEGIN " not in raw:
+              try:
+                  decoded = base64.b64decode(raw, validate=True).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
+                  if "BEGIN " in decoded:
+                      raw = decoded
+              except Exception:
+                  pass
+          with open(dst, "w", encoding="utf-8", newline="\n") as f:
+              f.write(raw + "\n")
+          PY
+            chmod 600 "$KEY_FILE"
+            ssh-keygen -lf "$KEY_FILE" || echo "::warning::Deploy key unreadable"
+            ssh-keyscan -t ed25519,rsa,ecdsa -H github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+            export GIT_SSH_COMMAND="ssh -i '$KEY_FILE' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+            if git clone --depth 1 git@github.com:STAR-10086/buct-one-web.git /tmp/buct-one-web; then
+              python3 - "r2-dist/latest.json" "/tmp/buct-one-web/src/data/release-snapshot.json" << 'PY'
+          import json, sys, datetime
+          src_path, dst_path = sys.argv[1], sys.argv[2]
+          with open(src_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          data["fetchedAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+          data["source"] = "r2"
+          with open(dst_path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+              cp CHANGELOG.md /tmp/buct-one-web/src/data/changelog-fallback.md
+              cd /tmp/buct-one-web
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add src/data/release-snapshot.json src/data/changelog-fallback.md
+              if ! git diff --cached --quiet; then
+                git commit -m "chore: 自动同步 ${TAG} 发版快照与更新日志"
+              else
+                git commit --allow-empty -m "chore: 触发 ${TAG} 官网构建与快照同步"
+              fi
+              git push origin main || echo "::warning::Push to buct-one-web failed (non-fatal)"
+            else
+              echo "::warning::Clone buct-one-web failed (non-fatal)"
+            fi
+            rm -rf "$KEY_FILE" /tmp/buct-one-web
+          fi
+          if [ -n "${PAGES_DEPLOY_HOOK:-}" ]; then
+            curl -fsS -X POST "${PAGES_DEPLOY_HOOK}" || echo "::warning::Pages deploy hook failed (non-fatal)"
+          fi
+
+  publish-gitee:
+    name: publish-gitee (optional)
+    needs: apk
+    if: inputs.publish_release == true && inputs.release_tag != '' && !contains(inputs.release_tag, '-')
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: .
+
+      - name: Publish release to Gitee and patch R2 update.json
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPO: ${{ vars.GITEE_REPO }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -609,7 +795,7 @@ jobs:
 
           LOOKUP_URL="${API}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}"
           LOOKUP_CODE="$(printf 'header = "Authorization: token %s"\nurl = "%s"\n' "${GITEE_TOKEN}" "${LOOKUP_URL}" | \
-            curl -sS -K - -o "${TMP_DIR}/release.json" -w "%{http_code}")"
+            curl -sS --connect-timeout 15 --max-time 30 -K - -o "${TMP_DIR}/release.json" -w "%{http_code}")"
           RELEASE_ID="$(python3 - "${TMP_DIR}/release.json" <<'PY'
           import json, sys
           try:
@@ -643,7 +829,7 @@ jobs:
               json.dump(payload, f, ensure_ascii=False)
           PY
             CREATE_CODE="$(printf 'header = "Authorization: token %s"\nurl = "%s"\n' "${GITEE_TOKEN}" "${API}/releases" | \
-              curl -sS -K - -X POST -H "Content-Type: application/json; charset=utf-8" \
+              curl -sS --connect-timeout 15 --max-time 30 -K - -X POST -H "Content-Type: application/json; charset=utf-8" \
                 --data-binary @"${TMP_DIR}/create-body.json" -o "${TMP_DIR}/create-resp.json" -w "%{http_code}")"
             RELEASE_ID="$(python3 - "${TMP_DIR}/create-resp.json" <<'PY'
           import json, sys
@@ -693,7 +879,8 @@ jobs:
             fi
             code="$(printf 'header = "Authorization: token %s"\nform = "access_token=%s"\nform = "file=@%s"\nurl = "%s"\n' \
               "${GITEE_TOKEN}" "${GITEE_TOKEN}" "${file}" "${API}/releases/${RELEASE_ID}/attach_files" | \
-              curl -sS -K - -o "${TMP_DIR}/upload-${arch}.json" -w "%{http_code}")"
+              curl -sS --http1.1 -H "Expect:" --connect-timeout 15 --max-time 180 --speed-limit 10240 --speed-time 30 \
+                -K - -o "${TMP_DIR}/upload-${arch}.json" -w "%{http_code}")"
             if [ "${code}" != "200" ] && [ "${code}" != "201" ]; then
               echo "::warning::Gitee 上传 ${name} 失败（HTTP ${code}）"
               return 1
@@ -776,124 +963,24 @@ jobs:
           print("Patched r2-dist/update.json with Gitee mirror URLs")
           PY
 
-      - name: Upload release to Cloudflare R2
-        if: inputs.publish_release == true && inputs.release_tag != '' && !contains(inputs.release_tag, '-')
-        env:
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          REPO_FULL_NAME: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          TAG="${RELEASE_TAG}"
+          # Gitee 全部上传成功后，单独补写带 giteeUrl 的 update.json 到 R2（不阻塞主发版）
           BUCKET="${R2_BUCKET:-buct-one}"
-
           if [ -z "${R2_ENDPOINT:-}" ] && [ -n "${R2_ACCOUNT_ID:-}" ]; then
             R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           fi
-
-          if [ -z "${R2_ENDPOINT:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
-            if [ "${REPO_FULL_NAME}" = "STAR-10086/buct-one" ]; then
-              echo "::error::正式版发布缺少 R2_ENDPOINT (或 R2_ACCOUNT_ID) / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY secrets"
-              exit 1
-            fi
-            echo "::warning::未配置 Cloudflare R2 secrets，跳过 R2 上传"
-            exit 0
-          fi
-
-          CLEAN_ENDPOINT="${R2_ENDPOINT%/}"
-          CLEAN_ENDPOINT="${CLEAN_ENDPOINT%/${BUCKET}}"
-
-          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
-          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
-          export AWS_DEFAULT_REGION="auto"
-          export AWS_EC2_METADATA_DISABLED="true"
-          export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
-          export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
-
-          POINTER_CACHE="public, max-age=60, stale-while-revalidate=300"
-
-          upload_obj() {
-            local src="$1"
-            local key="$2"
-            local ctype="$3"
-            local cache="$4"
-            echo "Uploading -> s3://${BUCKET}/${key}"
-            aws s3 cp "$src" "s3://${BUCKET}/${key}" \
+          if [ -n "${R2_ENDPOINT:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            CLEAN_ENDPOINT="${R2_ENDPOINT%/}"
+            CLEAN_ENDPOINT="${CLEAN_ENDPOINT%/${BUCKET}}"
+            export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+            export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+            export AWS_DEFAULT_REGION="auto"
+            export AWS_EC2_METADATA_DISABLED="true"
+            export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
+            export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
+            aws s3 cp "r2-dist/update.json" "s3://${BUCKET}/update.json" \
               --endpoint-url "${CLEAN_ENDPOINT}" \
               --no-progress \
-              --content-type "${ctype}" \
-              --cache-control "${cache}"
-          }
-
-          # 正式版仅上传 latest 固定短链副本与 App 自动更新清单 update.json（节省 R2 Class A 写入次数与存储）
-          for ARCH in arm64-v8a armeabi-v7a universal; do
-            upload_obj "release-dist/buct-one-${TAG}-${ARCH}.apk" "apk/latest/${ARCH}/buct-one-latest.apk" "application/vnd.android.package-archive" "${POINTER_CACHE}"
-          done
-          upload_obj "r2-dist/update.json" "update.json" "application/json; charset=utf-8" "${POINTER_CACHE}"
-          echo "Cloudflare R2 release upload complete for ${TAG}!"
-
-      - name: Sync release snapshot & trigger website rebuild (buct-one-web)
-        if: success() && inputs.publish_release == true && inputs.release_tag != '' && !contains(inputs.release_tag, '-')
-        env:
-          TAG: ${{ inputs.release_tag }}
-          WEB_REPO_DEPLOY_KEY: ${{ secrets.WEB_REPO_DEPLOY_KEY }}
-          PAGES_DEPLOY_HOOK: ${{ secrets.PAGES_DEPLOY_HOOK }}
-        run: |
-          if [ -n "${WEB_REPO_DEPLOY_KEY:-}" ]; then
-            mkdir -p "$HOME/.ssh"
-            chmod 700 "$HOME/.ssh"
-            KEY_FILE="$HOME/.ssh/web_deploy_key"
-            python3 - "$KEY_FILE" << 'PY'
-          import base64, os, sys
-          dst = sys.argv[1]
-          raw = os.environ.get("WEB_REPO_DEPLOY_KEY", "").replace("\r\n", "\n").replace("\r", "\n").strip()
-          if "BEGIN " not in raw:
-              try:
-                  decoded = base64.b64decode(raw, validate=True).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
-                  if "BEGIN " in decoded:
-                      raw = decoded
-              except Exception:
-                  pass
-          with open(dst, "w", encoding="utf-8", newline="\n") as f:
-              f.write(raw + "\n")
-          PY
-            chmod 600 "$KEY_FILE"
-            ssh-keygen -lf "$KEY_FILE" || echo "::warning::Deploy key unreadable"
-            ssh-keyscan -t ed25519,rsa,ecdsa -H github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
-            export GIT_SSH_COMMAND="ssh -i '$KEY_FILE' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-
-            if git clone --depth 1 git@github.com:STAR-10086/buct-one-web.git /tmp/buct-one-web; then
-              python3 - "r2-dist/latest.json" "/tmp/buct-one-web/src/data/release-snapshot.json" << 'PY'
-          import json, sys, datetime
-          src_path, dst_path = sys.argv[1], sys.argv[2]
-          with open(src_path, "r", encoding="utf-8") as f:
-              data = json.load(f)
-          data["fetchedAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-          data["source"] = "r2"
-          with open(dst_path, "w", encoding="utf-8") as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-              f.write("\n")
-          PY
-              cp CHANGELOG.md /tmp/buct-one-web/src/data/changelog-fallback.md
-              cd /tmp/buct-one-web
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git add src/data/release-snapshot.json src/data/changelog-fallback.md
-              if ! git diff --cached --quiet; then
-                git commit -m "chore: 自动同步 ${TAG} 发版快照与更新日志"
-              else
-                git commit --allow-empty -m "chore: 触发 ${TAG} 官网构建与快照同步"
-              fi
-              git push origin main || echo "::warning::Push to buct-one-web failed (non-fatal)"
-            else
-              echo "::warning::Clone buct-one-web failed (non-fatal)"
-            fi
-            rm -rf "$KEY_FILE" /tmp/buct-one-web
-          fi
-          if [ -n "${PAGES_DEPLOY_HOOK:-}" ]; then
-            curl -fsS -X POST "${PAGES_DEPLOY_HOOK}" || echo "::warning::Pages deploy hook failed (non-fatal)"
+              --content-type "application/json; charset=utf-8" \
+              --cache-control "public, max-age=60, stale-while-revalidate=300"
+            echo "Updated s3://${BUCKET}/update.json with Gitee mirror URLs"
           fi

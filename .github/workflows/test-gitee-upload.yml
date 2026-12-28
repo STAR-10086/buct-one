@@ -1,0 +1,72 @@
+name: test-gitee-upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to test upload (e.g. v0.3.8)'
+        required: true
+        default: 'v0.3.8'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Probe Gitee release asset upload speed and response
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ] || [ -z "${GITEE_REPO:-}" ]; then
+            echo "::error::缺少 GITEE_TOKEN 或 GITEE_REPO"
+            exit 1
+          fi
+
+          API="https://gitee.com/api/v5/repos/${GITEE_REPO}"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          echo "=== 1. Lookup Gitee release ${TAG} ==="
+          LOOKUP_CODE="$(printf 'header = "Authorization: token %s"\nurl = "%s"\n' \
+            "${GITEE_TOKEN}" "${API}/releases/tags/${TAG}" | \
+            curl -sS --http1.1 --connect-timeout 15 --max-time 30 -K - \
+              -o "${TMP_DIR}/release.json" \
+              -w "%{http_code}")"
+          echo "Lookup HTTP=${LOOKUP_CODE}"
+          RELEASE_ID="$(python3 -c "import json; d=json.load(open('${TMP_DIR}/release.json', encoding='utf-8')); print(d.get('id') or '')" || true)"
+          echo "RELEASE_ID=${RELEASE_ID}"
+          if [ -z "${RELEASE_ID}" ] || ! [[ "${RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::找不到 Gitee Release ${TAG}"
+            exit 1
+          fi
+
+          echo "=== 2. Download arm64-v8a APK from GitHub Release ==="
+          APK="${TMP_DIR}/buct-one-${TAG}-arm64-v8a.apk"
+          curl -fsSL --connect-timeout 15 --max-time 60 \
+            -o "${APK}" \
+            "https://github.com/${{ github.repository }}/releases/download/${TAG}/buct-one-${TAG}-arm64-v8a.apk"
+          ls -lh "${APK}"
+
+          echo "=== 3. Upload 1KB tiny probe file first ==="
+          TINY="${TMP_DIR}/buct-probe-${TAG}.txt"
+          printf 'buct-one gitee upload probe %s\n' "${TAG}" > "${TINY}"
+          printf 'header = "Authorization: token %s"\nform = "access_token=%s"\nform = "file=@%s"\nurl = "%s"\n' \
+            "${GITEE_TOKEN}" "${GITEE_TOKEN}" "${TINY}" "${API}/releases/${RELEASE_ID}/attach_files" | \
+            curl -sS --http1.1 -H "Expect:" --connect-timeout 15 --max-time 30 \
+              -K - -o "${TMP_DIR}/tiny-resp.json" \
+              -w "tiny HTTP=%{http_code} connect=%{time_connect}s tls=%{time_appconnect}s ttfb=%{time_starttransfer}s total=%{time_total}s speed_up=%{speed_upload}B/s\n"
+          python3 -c "import json; d=json.load(open('${TMP_DIR}/tiny-resp.json', encoding='utf-8')); print('tiny resp keys:', {k: d.get(k) for k in ('id','name','size','browser_download_url','message') if k in d})" || true
+
+          echo "=== 4. Upload real arm64-v8a APK (with Expect disabled + HTTP/1.1 + timeouts) ==="
+          printf 'header = "Authorization: token %s"\nform = "access_token=%s"\nform = "file=@%s"\nurl = "%s"\n' \
+            "${GITEE_TOKEN}" "${GITEE_TOKEN}" "${APK}" "${API}/releases/${RELEASE_ID}/attach_files" | \
+            curl -sS --http1.1 -H "Expect:" --connect-timeout 15 --max-time 180 --speed-limit 10240 --speed-time 30 \
+              -K - -o "${TMP_DIR}/apk-resp.json" \
+              -w "apk HTTP=%{http_code} connect=%{time_connect}s tls=%{time_appconnect}s ttfb=%{time_starttransfer}s total=%{time_total}s size_up=%{size_upload}B speed_up=%{speed_upload}B/s\n"
+          python3 -c "import json; d=json.load(open('${TMP_DIR}/apk-resp.json', encoding='utf-8')); print('apk resp:', {k: d.get(k) for k in ('id','name','size','browser_download_url','message') if k in d})" || true
