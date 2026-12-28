@@ -128,14 +128,24 @@ class TheolSyncService private constructor(
             try {
                 // 每次同步前检查加密库是否有来自教务登录页的最新凭证
                 restoreEncryptedSession()
-                val probedReminder = client.probeReminderHtml()
+                val probeResult = client.probeReminderHtmlDetailed()
+                val probedReminder = when (probeResult) {
+                    is TheolClient.ReminderProbeResult.Ok -> probeResult.html
+                    is TheolClient.ReminderProbeResult.ServerError -> {
+                        val message = "北化在线服务异常（HTTP ${probeResult.code}），请稍后再试"
+                        DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 服务端异常: HTTP ${probeResult.code}，跳过自动重登")
+                        val failed = recordCommitFailure(message, TheolParser.PARSER_VERSION)
+                        _theolState.value = failed
+                        return@withLock Result.failure(IllegalStateException(message))
+                    }
+                    TheolClient.ReminderProbeResult.SessionExpired -> null
+                }
                 if (probedReminder == null) {
-                    DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 返回 null，尝试自动重登恢复北化在线会话")
+                    DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 返回会话失效，尝试自动重登恢复北化在线会话")
                 }
                 if (probedReminder == null &&
                     !ensureSessionActiveWithAutoRelogin(forceSso = true, bypassCooldown = userInitiated)
                 ) {
-                    DiagnosticLog.w(DIAG_TAG, "自动重登失败，北化在线会话未建立")
                     val failed = recordCommitFailure("北化在线会话未建立，请重新登录教务系统或点击右上角登录", TheolParser.PARSER_VERSION)
                     _theolState.value = failed
                     return@withLock Result.failure(IllegalStateException(failed.lastError))

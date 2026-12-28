@@ -214,11 +214,19 @@ class TheolClient {
             it.name.equals("JSESSIONID", ignoreCase = true) && it.value.isNotBlank()
         }
 
+    /** 探针结果：区分真正会话过期与服务端 5xx，避免把服务端故障误判为会话失效触发静默重登 */
+    sealed class ReminderProbeResult {
+        data class Ok(val html: String) : ReminderProbeResult()
+        object SessionExpired : ReminderProbeResult()
+        data class ServerError(val code: Int) : ReminderProbeResult()
+    }
+
     /**
      * 快速探针：仅请求一次待办索引页验证已有 JSESSIONID 是否存活。
-     * 成功时返回响应 HTML 并刷新会话校验时间戳（可直接复用于列表解析，避免多余重定向）；失效则返回 null。
+     * 成功时返回响应 HTML 并刷新会话校验时间戳（可直接复用于列表解析，避免多余重定向）；
+     * HTTP 5xx 返回 [ReminderProbeResult.ServerError]，其它失败返回 [ReminderProbeResult.SessionExpired]。
      */
-    fun probeReminderHtml(): String? {
+    fun probeReminderHtmlDetailed(): ReminderProbeResult {
         val req = Request.Builder()
             .url(MEOL_REMINDER_URL)
             .header("User-Agent", UA)
@@ -226,29 +234,44 @@ class TheolClient {
             .get()
             .build()
         noRedirectClient.newCall(req).execute().use { resp ->
+            if (resp.code in 500..599) {
+                DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 服务端异常: HTTP ${resp.code} @ ${DiagnosticLog.redactUrl(MEOL_REMINDER_URL)}")
+                return ReminderProbeResult.ServerError(resp.code)
+            }
             if (resp.code != 200) {
                 DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 失败: HTTP ${resp.code} @ ${DiagnosticLog.redactUrl(MEOL_REMINDER_URL)}")
-                return null
+                return ReminderProbeResult.SessionExpired
             }
             val finalUrl = resp.request.url
             if (!finalUrl.host.equals("course.buct.edu.cn", ignoreCase = true)) {
                 DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 跳转到非预期域名: ${DiagnosticLog.redactUrl(finalUrl.toString())}")
-                return null
+                return ReminderProbeResult.SessionExpired
             }
             val html = decodeResponseBody(resp)
             if (TheolParser.isPermissionDeniedOrExpired(html)) {
                 DiagnosticLog.w(DIAG_TAG, "probeReminderHtml 检测到会话过期/无权限页面: ${DiagnosticLog.redactUrl(finalUrl.toString())}")
-                return null
+                return ReminderProbeResult.SessionExpired
             }
             lastSessionVerifiedAt = System.currentTimeMillis()
-            return html
+            return ReminderProbeResult.Ok(html)
         }
     }
+
+    /** 兼容旧调用：仅会话有效时返回 HTML，会话过期或服务端异常均返回 null */
+    fun probeReminderHtml(): String? =
+        (probeReminderHtmlDetailed() as? ReminderProbeResult.Ok)?.html
 
     /** 检查当前会话是否可直接访问北化在线（优先快速探针，失效时再通过 TGT 自动换票） */
     fun ensureSessionActive(forceSso: Boolean = false): Boolean {
         if (!forceSso && hasMeolSessionCookie()) {
-            if (probeReminderHtml() != null) return true
+            when (val probe = probeReminderHtmlDetailed()) {
+                is ReminderProbeResult.Ok -> return true
+                is ReminderProbeResult.ServerError -> {
+                    DiagnosticLog.w(DIAG_TAG, "ensureSessionActive 会话探针服务端异常: HTTP ${probe.code}")
+                    return false
+                }
+                ReminderProbeResult.SessionExpired -> Unit
+            }
         }
         val probe = followAuthRedirects(
             Request.Builder()
@@ -268,7 +291,14 @@ class TheolClient {
                 !TheolParser.isPermissionDeniedOrExpired(body)
         }
         if (!landed) return false
-        return probeReminderHtml() != null
+        return when (val probe = probeReminderHtmlDetailed()) {
+            is ReminderProbeResult.Ok -> true
+            ReminderProbeResult.SessionExpired -> false
+            is ReminderProbeResult.ServerError -> {
+                DiagnosticLog.w(DIAG_TAG, "ensureSessionActive 换票后探针服务端异常: HTTP ${probe.code}")
+                false
+            }
+        }
     }
 
     /**
